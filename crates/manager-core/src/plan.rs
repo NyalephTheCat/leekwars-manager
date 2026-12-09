@@ -301,11 +301,51 @@ pub struct Cost {
     pub potions: u32,
 }
 
+/// How much a [`Risk`] matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskLevel {
+    /// Worth knowing.
+    Info,
+    /// Spends something or may fail.
+    Caution,
+    /// Likely to lose something.
+    Danger,
+}
+
+/// Something to weigh before confirming a plan (what it spends, forge odds, the credential
+/// it uses). Derived from the plan; not part of its hash.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Risk {
+    /// How much it matters.
+    pub level: RiskLevel,
+    /// Kind (`spend`, `restat`, `success`, `break`, `session`, `nothing`).
+    pub kind: String,
+    /// In words.
+    pub message: String,
+    /// The probability, for odds (0 to 1).
+    pub probability: Option<f64>,
+}
+
+impl Risk {
+    fn new(level: RiskLevel, kind: &str, message: impl Into<String>) -> Self {
+        Risk {
+            level,
+            kind: kind.to_owned(),
+            message: message.into(),
+            probability: None,
+        }
+    }
+}
+
 /// A computed plan.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     /// Id (to confirm it).
     pub id: String,
+    /// What it does, in one line.
+    #[serde(default)]
+    pub title: String,
     /// The request.
     pub request: Request,
     /// Action type.
@@ -328,6 +368,9 @@ pub struct Plan {
     pub warnings: Vec<String>,
     /// What it spends.
     pub cost: Cost,
+    /// What to weigh before confirming it.
+    #[serde(default)]
+    pub risks: Vec<Risk>,
     /// State.
     pub state: PlanState,
     /// Whether it is stored (false in read-only mode: a dry run).
@@ -370,6 +413,129 @@ pub(crate) struct Draft {
     pub changes: Vec<Change>,
     pub warnings: Vec<String>,
     pub cost: Cost,
+}
+
+/// A plan's title: what it does, in one line.
+pub(crate) fn title(request: &Request, draft: &Draft) -> String {
+    let capitalised = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().map_or_else(String::new, |c| {
+            c.to_uppercase().chain(chars).collect::<String>()
+        })
+    };
+    match request {
+        Request::AiPull {
+            accounts, folder, ..
+        } => format!(
+            "Pull `{folder}` on {} account{}",
+            accounts.len(),
+            if accounts.len() == 1 { "" } else { "s" }
+        ),
+        _ if draft.calls.is_empty() => format!("{}: nothing to do", request.action()),
+        Request::LoadoutApply { build_name, .. } => format!(
+            "Apply build `{build_name}`{}",
+            draft
+                .calls
+                .last()
+                .and_then(|c| c.note.strip_prefix("apply it"))
+                .unwrap_or("")
+        ),
+        _ => capitalised(&draft.calls[0].note),
+    }
+}
+
+fn odds(p: f64) -> String {
+    format!("{:.1} %", p * 100.0)
+}
+
+/// What to weigh before confirming: costs, forge odds, session use.
+pub(crate) fn risks(request: &Request, draft: &Draft) -> Vec<Risk> {
+    let mut out = Vec::new();
+    if draft.calls.is_empty() {
+        out.push(Risk::new(RiskLevel::Info, "nothing", "nothing to send"));
+    }
+    let cost = draft.cost;
+    if cost.habs > 0 {
+        out.push(Risk::new(
+            RiskLevel::Caution,
+            "spend",
+            format!("spends {} habs", cost.habs),
+        ));
+    }
+    if cost.crystals > 0 {
+        out.push(Risk::new(
+            RiskLevel::Caution,
+            "spend",
+            format!("spends {} crystals", cost.crystals),
+        ));
+    }
+    if cost.potions > 0 {
+        out.push(Risk::new(
+            RiskLevel::Caution,
+            "restat",
+            format!(
+                "uses {} restat potion{}",
+                cost.potions,
+                if cost.potions == 1 { "" } else { "s" }
+            ),
+        ));
+    }
+    if let Request::ForgeAlter { .. } = request {
+        let preview = draft.inputs.get("preview");
+        let p = |key: &str| {
+            preview
+                .and_then(|v| v.get(key))
+                .and_then(Value::as_f64)
+                .map(|p| if p > 1.0 { p / 100.0 } else { p })
+        };
+        if let Some(success) = p("probability") {
+            let level = if success < 0.5 {
+                RiskLevel::Caution
+            } else {
+                RiskLevel::Info
+            };
+            out.push(Risk {
+                probability: Some(success),
+                ..Risk::new(
+                    level,
+                    "success",
+                    format!("succeeds with probability {}", odds(success)),
+                )
+            });
+        }
+        if let Some(breaks) = p("break_probability") {
+            let level = if breaks >= 0.5 {
+                RiskLevel::Danger
+            } else if breaks > 0.0 {
+                RiskLevel::Caution
+            } else {
+                RiskLevel::Info
+            };
+            out.push(Risk {
+                probability: Some(breaks),
+                ..Risk::new(
+                    level,
+                    "break",
+                    format!("the component breaks with probability {}", odds(breaks)),
+                )
+            });
+        }
+    }
+    let mut session: Vec<&str> = draft
+        .calls
+        .iter()
+        .filter(|c| c.via == Credential::Session)
+        .map(|c| c.account.as_str())
+        .collect();
+    session.dedup();
+    for account in session {
+        out.push(Risk::new(
+            RiskLevel::Info,
+            "session",
+            format!("uses the logged-in session of `{account}`"),
+        ));
+    }
+    out
 }
 
 /// JSON with object keys sorted at every level (independent of map implementations).
@@ -479,6 +645,55 @@ mod tests {
         assert_eq!(v["action"], "forge.alter");
         let text = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), r);
+    }
+
+    #[test]
+    fn titles_and_risks() {
+        let r = Request::MarketBuy {
+            account: "a".into(),
+            item: 49,
+            quantity: 2,
+            currency: Currency::Habs,
+        };
+        let d = Draft {
+            calls: vec![Call::new(
+                "a",
+                Credential::Key,
+                Scope::Account,
+                HttpMethod::Post,
+                "market/buy-habs-quantity",
+                &[],
+                "buy 2 × potion for 10 habs",
+            )],
+            cost: Cost {
+                habs: 10,
+                ..Cost::default()
+            },
+            ..Draft::default()
+        };
+        assert_eq!(title(&r, &d), "Buy 2 × potion for 10 habs");
+        let found = risks(&r, &d);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "spend");
+        let f = Request::ForgeAlter {
+            account: "a".into(),
+            component: 1,
+            alterations: vec![(1, 1)],
+        };
+        let d = Draft {
+            inputs: json!({"preview": {"probability": 0.25, "break_probability": 0.6}}),
+            calls: d.calls,
+            ..Draft::default()
+        };
+        let found = risks(&f, &d);
+        let breaks = found.iter().find(|r| r.kind == "break").unwrap();
+        assert_eq!(breaks.level, RiskLevel::Danger);
+        assert_eq!(breaks.probability, Some(0.6));
+        assert!(
+            found
+                .iter()
+                .any(|r| r.kind == "success" && r.level == RiskLevel::Caution)
+        );
     }
 
     #[test]

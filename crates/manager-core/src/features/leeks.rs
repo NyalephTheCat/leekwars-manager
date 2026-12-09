@@ -1,10 +1,12 @@
 //! Accounts and leeks: farmer summaries, a leek's characteristics, capital and equipment.
 
+use std::collections::BTreeMap;
+
 use leekwars_api::{CachePolicy, Equipped};
 use leekwars_data::Stat;
 use manager_store::AccountRow;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::error::Result;
 use crate::manager::Manager;
@@ -99,7 +101,69 @@ pub struct LeekDetail {
     pub residual: Vec<StatLine>,
 }
 
+/// A loadout saved on an account (`loadout/get-all`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedLoadoutLine {
+    /// Set id.
+    pub id: u64,
+    /// Name.
+    pub name: String,
+    /// Weapon names (forgotten weapons included).
+    pub weapons: Vec<String>,
+    /// Chip names.
+    pub chips: Vec<String>,
+    /// Component names, by slot.
+    pub components: Vec<String>,
+    /// Capital per characteristic.
+    pub capital: BTreeMap<String, u32>,
+    /// The loadout in the official loadout format: a build that
+    /// [`crate::Request::LoadoutApply`] accepts.
+    pub build: String,
+}
+
 impl Manager {
+    /// The loadouts saved on an account, each with its build text (official format).
+    pub async fn saved_loadouts(&self, account: &str) -> Result<Vec<SavedLoadoutLine>> {
+        let game = self.game_data().await?;
+        let loadouts = self.reader(account).await?.loadouts().await?;
+        let names = |ids: &[i32]| -> Vec<String> {
+            ids.iter().map(|&t| Manager::item_name(&game, t)).collect()
+        };
+        Ok(loadouts
+            .into_iter()
+            .map(|l| {
+                let mut components = l.components.clone();
+                components.sort_by_key(|c| c.index);
+                let build = json!({
+                    "type": "leek-wars-loadout",
+                    "name": l.name,
+                    "weapons": l.weapons,
+                    "forgotten_weapons": l.forgotten_weapons,
+                    "chips": l.chips,
+                    "components": components
+                        .iter()
+                        .map(|c| json!({"item": c.template, "stats": c.stats}))
+                        .collect::<Vec<_>>(),
+                    "stats": l.stats,
+                });
+                let mut weapons = names(&l.weapons);
+                weapons.extend(names(&l.forgotten_weapons));
+                SavedLoadoutLine {
+                    id: l.id,
+                    weapons,
+                    chips: names(&l.chips),
+                    components: components
+                        .iter()
+                        .map(|c| Manager::item_name(&game, c.template))
+                        .collect(),
+                    capital: l.stats.clone(),
+                    name: l.name,
+                    build: build.to_string(),
+                }
+            })
+            .collect())
+    }
+
     /// An account's farmer and leeks (refreshes the local accounts index unless read-only).
     pub async fn account_summary(&self, account: &str) -> Result<AccountSummary> {
         let name = self.account(account)?.name.clone();

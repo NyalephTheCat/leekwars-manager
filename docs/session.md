@@ -49,5 +49,7 @@ Linux). In tests a memory store replaces it.
 - Clone URLs must be `https://` without credentials: plans and the log keep URLs.
 - Requests are spaced 200 ms apart across all accounts and sessions (one shared limiter), and
   `429 rate_limit` answers are retried after their `retry_after`.
-- The coming local web server listens on 127.0.0.1 only, checks `Host`/`Origin` and needs a
-  per-process key on every call; it receives plans and reports, never credentials.
+- The local web server (`lw serve`) listens on 127.0.0.1 only, checks `Host`/`Origin` and
+  needs a per-process key on every call; it receives plans and reports, never credentials.
+  A login from the web page posts the password to that local server only (see
+  [Web app](web.md)).

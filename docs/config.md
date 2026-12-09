@@ -17,6 +17,9 @@ fights_dir = "/path/to/leekwars/leekwars-private/data/fights"
 ai_dir = "/path/to/leekwars-verdant"    # local working tree of the deployed AI
 ai_folder = "verdant"                   # its folder (git clone) on the accounts
 
+[forge]
+max_break_percent = 25                  # alterations above this break probability are refused
+
 [accounts.main]
 session = true                          # opt in to session-only actions
 login = "MyLogin"                       # login name for `lw session login` (not a secret)

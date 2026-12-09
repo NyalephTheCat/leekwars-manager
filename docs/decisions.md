@@ -102,3 +102,56 @@ it is a local write: read-only runs only count.
 Plans and the log keep every parameter, so a clone URL with credentials would leak a secret
 into them; such URLs are refused. Private repositories (D-018's per-repo read-only token) need
 a secret-aware parameter, left for a later slice.
+
+## M-013 — The local web app is a thin front-end; the protocol mirrors the core's JSON · 2026-12-09
+
+`manager-server` (axum) turns each route into one call on `Manager` and sends its value;
+`manager-web` (Leptos, client-side) renders it. `manager-protocol` holds plain `serde` types
+whose JSON is exactly the core's (the server converts core → protocol through JSON, and its
+tests compare both serialisations), plus the API's own types (status, dashboard, request
+bodies, errors) and the list of routes. It depends on `serde` only, so it builds for WASM.
+Rejected: the core depending on the protocol for its types (the core's types carry
+behaviour and foreign conversions; one crate per concern keeps the WASM side free of
+tokio, SQLite and the keyring), server functions (`server_fn` ties the API to Leptos and
+hides it from other front-ends).
+
+## M-014 — Web authentication: one-time launch token in the fragment, API key in a header · 2026-12-09
+
+At each start the server draws a launch token and an API key (32 random bytes each). The
+launch link carries the token in the URL fragment; the page exchanges it once
+(`POST /api/auth/exchange`) for the key, keeps the key in this origin's storage and sends it
+as `x-lw-key` on every call. The browser is opened on a 0600 launch file (in
+`$XDG_RUNTIME_DIR`), not on the URL, so the token is never on a command line. Also: `Host`
+must be the server's (DNS rebinding), `Origin`, when sent, the server's own, `/api` calls
+`Sec-Fetch-Site: same-origin`, state-changing calls an `Origin` and a JSON body, no CORS,
+strict CSP. Rejected: an HttpOnly cookie (cookies are shared by every port of 127.0.0.1, so
+any other local server the browser visits would receive it, and it would need its own CSRF
+token), the token in the query string (server logs, history, `Referer`), a fixed key in the
+config (another secret on disk).
+
+## M-015 — Forge cap in the core; the preview is a read · 2026-12-09
+
+`[forge] max_break_percent` (default 2) caps the break probability an alteration may be
+planned with; above it planning is refused, for every front-end. 2 % is the cap the lab's forge
+planner uses (`lab plan forge`): at or below 25 % of a component's capacity, useful alterations
+preview at 0.04–0.5 % break, so a higher cap only admits the attempts the forge model warns about
+(beyond the 25 % threshold, TP/MP). Raise it in the config deliberately. `Manager::forge_preview`
+returns the server's preview (odds, rolls, fits) and whether planning would be blocked, and
+`Manager::forge_catalog` the components and alteration items; the web page previews before
+it offers to plan.
+
+## M-016 — Plans carry a title and risks · 2026-12-09
+
+The core adds to each plan a one-line `title` and `risks` (habs, crystals and potions spent,
+forge success and break odds, session use), so front-ends show the same summary. Both are
+derived from the plan and not part of its hash; stored plans without them still load.
+
+## M-017 — Frontend: Leptos 0.8, cargo + wasm-bindgen, served from a directory · 2026-12-09
+
+Leptos 0.8 is the current stable release (0.9 is a release candidate). The frontend builds
+with plain cargo for `wasm32-unknown-unknown` and the `wasm-bindgen` CLI (`just web`), which
+works without `trunk`; CI builds the WASM crates with cargo only. The server reads the built
+files from a directory (`--web-dir`, `LW_WEB_DIR`, or the checkout's `dist`) rather than
+embedding them, so the Rust build never depends on the WASM build. The page loads no external
+resource. Saved loadouts are applied by turning them into the official loadout format (what
+`Request::LoadoutApply` already accepts) in the core.

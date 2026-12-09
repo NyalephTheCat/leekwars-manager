@@ -7,5 +7,8 @@ on:
 
 jobs:
   rust:
-    # The live smoke test (LW_LIVE_SMOKE) never runs in CI: no tokens there.
+    # The live smoke test (LW_LIVE_SMOKE) never runs in CI: no tokens there. The frontend is
+    # checked as a wasm32 build (plain cargo); bundling it (`just web`, wasm-bindgen) is local.
     uses: NyalephTheCat/leekwars-dev/.github/workflows/rust.yml@main
+    with:
+      wasm-packages: "manager-protocol manager-web"

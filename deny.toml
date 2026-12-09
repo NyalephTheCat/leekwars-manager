@@ -16,6 +16,8 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
+    "CC0-1.0",   # base16 (Leptos, web frontend)
+    "BSL-1.0",   # xxhash-rust (Leptos, web frontend)
 ]
 confidence-threshold = 0.9
 
@@ -27,6 +29,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; keyring still on zbus 5" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; keyring still on zbus 5" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; keyring still on zbus 5" },
+    { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained proc macro used by Leptos 0.8 (web frontend); no vulnerability" },
 ]
 
 [bans]

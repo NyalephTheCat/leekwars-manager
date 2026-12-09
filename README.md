@@ -10,10 +10,12 @@ through **plan → confirm**. Part of the multi-repo project described in
 |---|---|
 | [`manager-core`](crates/manager-core) | The application core every front-end calls: accounts (API keys never leave it), the plan → confirm engine (hashed inputs, 15-minute expiry, execute-once, local log, read-only mode, pre-approvals), per-call credentials by endpoint scope (API key tier or logged-in session), features: leeks and loadouts, restats, AI sync, inventory and market, forge, git, fight harvest, sessions |
 | [`manager-store`](crates/manager-store) | Local state: TOML config, SQLite (accounts index, plans, log, AI deployments), paths |
-| [`manager-cli`](crates/manager-cli) | `lw`, the command line |
+| [`manager-protocol`](crates/manager-protocol) | The JSON shared by the server and the web frontend (plain `serde`, native and WASM) |
+| [`manager-server`](crates/manager-server) | The local web app's server: axum on 127.0.0.1 only, per-process API key from a one-time launch link, Host/Origin/CSRF checks, serves the frontend |
+| [`manager-web`](crates/manager-web) | The web frontend (Leptos, client-side, WASM): accounts, leeks, plans, AI sync, inventory and market, forge, fights, sessions |
+| [`manager-cli`](crates/manager-cli) | `lw`, the command line (and `lw serve`) |
 
-Next: `manager-protocol` and `manager-server` + `manager-web` (local web app), then the TUI and
-the desktop shell, all over the same core.
+Next: the TUI and the desktop shell (Tauri around `manager-web`), all over the same core.
 
 ```sh
 cargo install --locked --path crates/manager-cli
@@ -24,6 +26,7 @@ lw loadout apply builds/strength.toml --leek MyLeek --account main   # prints a 
 lw plan confirm 3fa2c1d0                      # recomputed, hash-checked, executed once
 lw ai pull --folder verdant                   # all accounts, one plan
 lw --read-only fights harvest                 # dry run: counts only
+just web && lw serve                          # the local web app (one-time link, 127.0.0.1)
 ```
 
 Configuration (`~/.config/leekwars-manager/config.toml`), the safety model, the CLI and the
@@ -35,6 +38,9 @@ session design: [`docs/`](docs/introduction.md) (`mdbook serve`).
 just check        # fmt, clippy, tests (mock site), docs, cargo-deny
 just smoke        # read-only smoke test against leekwars.com (tokens from ../.env)
 just check-light  # without the lab integration
+just web          # build the web frontend (cargo + wasm-bindgen CLI)
+just demo         # the web app over a mock site with made-up accounts
+just web-smoke    # headless browser smoke test of the frontend against the demo
 ```
 
 Tests run against a local mock of the site: no test logs in or writes to a real account.

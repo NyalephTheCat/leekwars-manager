@@ -12,6 +12,8 @@ authors = ["NyalephTheCat"]
 
 [workspace.dependencies]
 manager-core = { path = "crates/manager-core", version = "0.1.0" }
+manager-protocol = { path = "crates/manager-protocol", version = "0.1.0" }
+manager-server = { path = "crates/manager-server", version = "0.1.0" }
 manager-store = { path = "crates/manager-store", version = "0.1.0" }
 
 # leekwars-core: git tag until published on crates.io (local checkouts via the umbrella [patch]).
@@ -27,8 +29,11 @@ leekwars-fightlog = { git = "https://github.com/NyalephTheCat/leekwars-core", ta
 lab-loadout = { git = "https://github.com/NyalephTheCat/leekwars-lab", tag = "v0.1.0", version = "0.1.0" }
 
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
+getrandom = "0.4"
+http-body-util = "0.1"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 keyring = "4"
 reqwest = { version = "0.13", default-features = false }
@@ -41,8 +46,9 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs"] }
 toml = "1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 wiremock = "0.6"
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -53,3 +59,11 @@ all = { level = "warn", priority = -1 }
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The web frontend's WebAssembly (`just web`): small rather than fast to build.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

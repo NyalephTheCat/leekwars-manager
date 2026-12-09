@@ -25,6 +25,7 @@ the id to confirm.
 | `lw plan list [--all]` / `show <id>` / `confirm <id>` / `discard <id>` | plans |
 | `lw history [--limit N]` | the local log |
 | `lw session login\|status\|logout --account A` | sessions |
+| `lw serve [--port P] [--no-open] [--web-dir D]` | the local web app on 127.0.0.1 (see [Web app](web.md)); prints a one-time link and opens the browser |
 
 Leeks are given by id or name; items by id or name (`potion_restat`).
 

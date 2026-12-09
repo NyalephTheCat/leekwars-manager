@@ -97,6 +97,23 @@ pub struct WorkspaceConfig {
     pub ai_folder: Option<String>,
 }
 
+/// Forge settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForgeConfig {
+    /// Highest break probability (percent, 0 to 100) an alteration may be planned with;
+    /// above it the plan is refused (default 25).
+    pub max_break_percent: u32,
+}
+
+impl Default for ForgeConfig {
+    fn default() -> Self {
+        ForgeConfig {
+            max_break_percent: 2,
+        }
+    }
+}
+
 /// An action that runs without a separate confirmation, within a scope and limits.
 /// Anything outside falls back to plan → confirm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +162,8 @@ pub struct Config {
     pub api: ApiConfig,
     /// Workspace paths.
     pub workspace: WorkspaceConfig,
+    /// Forge settings.
+    pub forge: ForgeConfig,
     /// Per-account settings, by account name (lower case).
     pub accounts: BTreeMap<String, AccountConfig>,
     /// Pre-approved actions.
@@ -217,6 +236,8 @@ mod tests {
             [workspace]
             fights_dir = "/p/data/fights"
             ai_folder = "verdant"
+            [forge]
+            max_break_percent = 10
             [accounts.main]
             session = true
             login = "MyLogin"
@@ -236,6 +257,8 @@ mod tests {
         assert!(c.account("main").session);
         assert!(c.preapproved[0].covers_account("heaven"));
         assert_eq!(c.api.min_interval_ms, 200);
+        assert_eq!(c.forge.max_break_percent, 10);
+        assert_eq!(Config::default().forge.max_break_percent, 2);
     }
 
     #[test]

@@ -6,10 +6,12 @@ change to an account planned, shown and confirmed before it happens.
 ## Architecture
 
 ```text
-manager-cli (lw) ─┐
-manager-server ───┤  (next: local web app, axum + Leptos)
-manager-tui ──────┤  (later)
-manager-desktop ──┘  (later, Tauri)
+manager-cli (lw) ─────────────┐
+manager-web (Leptos, WASM)    │
+   └─ HTTP ─► manager-server ─┤  local web app: axum on 127.0.0.1 (`lw serve`)
+               (manager-protocol: the JSON both sides share)
+manager-tui ──────────────────┤  (later)
+manager-desktop ──────────────┘  (later, Tauri around manager-web)
         │
         ▼
 manager-core ── plan → confirm engine, accounts and credentials, features
@@ -28,15 +30,15 @@ manager-core ── plan → confirm engine, accounts and credentials, features
 - **Async at the edge** (D-016): the core is tokio-based (it is an I/O edge); the store is
   synchronous SQLite behind a mutex.
 
-## Features (slice 1)
+## Features
 
 | Feature | Reads | Writes (plan → confirm) |
 |---|---|---|
-| Accounts and leeks | farmer, leeks, characteristics, capital, equipment, the worn loadout (capital inferred) | — |
+| Accounts and leeks | farmer, leeks, characteristics, capital, equipment, the worn loadout (capital inferred), saved loadouts | — |
 | Loadouts | — | apply a build file (official loadout JSON or lab-loadout TOML/JSON) validated by lab-loadout's rules, with a restat potion when capital moves (`loadout/create` + `loadout/apply`); restat (`leek/use-potion`, admin potion first) |
-| AI sync | compare the accounts' AI folder with a local tree | `git/pull` on all accounts; assign an AI to a leek (`leek/set-ai`) |
+| AI sync | compare the accounts' AI folder with a local tree; deployment health (folder, compile state, leeks on it) | `git/pull` on all accounts; assign an AI to a leek (`leek/set-ai`) |
 | Inventory and market | every inventory list (weapons, chips, potions incl. admin restat potions, alteration items, components with their alterations, resources, schemes…), copies worn, market prices | buy with habs (`account` key) or crystals (session) |
-| Forge | — | alter a component: the plan carries the server's preview (success and break odds) |
+| Forge | the server's preview (success and break odds) | alter a component: the plan carries the preview; refused above `[forge] max_break_percent` |
 | Git (session) | `git/status` | `git/clone`, `git/checkout` |
-| Fights | harvest finished fights of the accounts into the fight corpus (`YYYY-MM.jsonl.zst` + `sets/mine.ids`) | — (local files only) |
+| Fights | recent fights; harvest finished fights of the accounts into the fight corpus (`YYYY-MM.jsonl.zst` + `sets/mine.ids`) | — (local files only) |
 | Sessions | session status | login, logout (opt-in per account) |

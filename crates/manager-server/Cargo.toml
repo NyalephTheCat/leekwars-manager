@@ -1,0 +1,36 @@
+[package]
+name = "manager-server"
+description = "Local web server of the Leek Wars account manager (unofficial): JSON API over manager-core on 127.0.0.1, serves the web frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+## Apply builds (loadout model and rules from leekwars-lab).
+lab = ["manager-core/lab"]
+
+[dependencies]
+manager-core.workspace = true
+manager-protocol.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "signal"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+leekwars-data.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

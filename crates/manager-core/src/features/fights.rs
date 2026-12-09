@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use leekwars_api::CachePolicy;
+use leekwars_data::{FightContext, FightType};
 use leekwars_fightlog::corpus::Corpus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +44,48 @@ pub struct HarvestReport {
     pub failed: Vec<u64>,
 }
 
+/// A fight of an account's recent history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FightLine {
+    /// Fight id.
+    pub id: u64,
+    /// Start time (Unix seconds).
+    pub date: i64,
+    /// Fight type code.
+    pub kind: i32,
+    /// Fight type (`solo`, `farmer`, `team`, `battle_royale`…; the code when unknown).
+    pub kind_name: String,
+    /// Context code.
+    pub context: i32,
+    /// Context (`garden`, `test`, `challenge`, `tournament`…; the code when unknown).
+    pub context_name: String,
+    /// Whether it is over.
+    pub finished: bool,
+    /// The result for the account (`win`, `defeat`, `draw`), when the site gives it.
+    pub result: Option<String>,
+    /// Names on the first side.
+    pub team1: Vec<String>,
+    /// Names on the second side.
+    pub team2: Vec<String>,
+}
+
+/// The name of a LeekScript constant without its prefix, lower case (`FIGHT_TYPE_SOLO` → `solo`).
+fn code_name(constant: Option<&str>, prefix: &str, code: i32) -> String {
+    constant
+        .and_then(|c| c.strip_prefix(prefix))
+        .map_or_else(|| code.to_string(), str::to_lowercase)
+}
+
+fn side_names(fight: &serde_json::Map<String, Value>, side: u8) -> Vec<String> {
+    ["leeks", "farmers"]
+        .iter()
+        .find_map(|k| fight.get(&format!("{k}{side}")).and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
 fn io(path: &Path) -> impl FnOnce(leekwars_fightlog::corpus::CorpusError) -> Error + '_ {
     move |e| Error::Io {
         path: path.display().to_string(),
@@ -76,6 +119,42 @@ fn known_ids(corpus: &Corpus) -> Result<BTreeSet<u64>> {
 }
 
 impl Manager {
+    /// The account's recent fights (the farmer's history), newest first, at most `limit`.
+    pub async fn recent_fights(&self, account: &str, limit: usize) -> Result<Vec<FightLine>> {
+        let farmer = self.reader(account).await?.farmer().await?;
+        let mut fights: Vec<FightLine> = farmer
+            .fight_history
+            .iter()
+            .map(|f| FightLine {
+                id: f.id,
+                date: f.date,
+                kind: f.kind,
+                kind_name: code_name(
+                    FightType::from(i64::from(f.kind)).constant_name(),
+                    "FIGHT_TYPE_",
+                    f.kind,
+                ),
+                context: f.context,
+                context_name: code_name(
+                    FightContext::from(i64::from(f.context)).constant_name(),
+                    "FIGHT_CONTEXT_",
+                    f.context,
+                ),
+                finished: f.is_finished(),
+                result: f
+                    .other
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                team1: side_names(&f.other, 1),
+                team2: side_names(&f.other, 2),
+            })
+            .collect();
+        fights.sort_by_key(|f| std::cmp::Reverse((f.date, f.id)));
+        fights.truncate(limit);
+        Ok(fights)
+    }
+
     /// Harvests the finished fights of the accounts' farmer and leek histories that the
     /// corpus does not have (any set), at most `limit` per run, and adds every harvested id
     /// to the `mine` set. Reads only on the site; in read-only mode nothing is fetched or
@@ -163,5 +242,22 @@ impl Manager {
             .collect();
         corpus.add_to_set(SET, in_corpus).map_err(io(&dir))?;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn names_codes_and_sides() {
+        let solo = FightType::from(0i64).constant_name();
+        assert_eq!(code_name(solo, "FIGHT_TYPE_", 0), "solo");
+        assert_eq!(code_name(None, "FIGHT_TYPE_", 42), "42");
+        let fight = json!({"leeks1": [{"name": "A"}, {"name": "B"}], "farmers2": [{"name": "C"}]});
+        let map = fight.as_object().unwrap();
+        assert_eq!(side_names(map, 1), ["A", "B"]);
+        assert_eq!(side_names(map, 2), ["C"]);
     }
 }

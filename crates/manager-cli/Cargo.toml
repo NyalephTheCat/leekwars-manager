@@ -16,16 +16,17 @@ path = "src/main.rs"
 [features]
 default = ["lab"]
 ## Apply builds (loadout model and rules from leekwars-lab).
-lab = ["manager-core/lab"]
+lab = ["manager-core/lab", "manager-server/lab"]
 
 [dependencies]
 manager-core.workspace = true
+manager-server.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 zeroize.workspace = true
 
 [lints]

@@ -5,8 +5,10 @@
 //! executes it.
 
 use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -83,6 +85,18 @@ enum Command {
     /// Logged-in sessions for session-only actions.
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Serve the local web app on 127.0.0.1 and open it in the browser.
+    Serve {
+        /// Port (on 127.0.0.1 only).
+        #[arg(long, default_value_t = manager_server::DEFAULT_PORT)]
+        port: u16,
+        /// Do not open a browser; only print the launch URL.
+        #[arg(long)]
+        no_open: bool,
+        /// Directory of the built frontend (default: this checkout's `crates/manager-web/dist`).
+        #[arg(long, env = "LW_WEB_DIR")]
+        web_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -333,6 +347,9 @@ fn print_plan(plan: &Plan) {
         "dry run".to_owned()
     };
     println!("plan {} · {} · {}", plan.id, plan.action, state);
+    if !plan.title.is_empty() {
+        println!("  {}", plan.title);
+    }
     if plan.calls.is_empty() {
         println!("  nothing to send");
     }
@@ -348,6 +365,9 @@ fn print_plan(plan: &Plan) {
     }
     for w in &plan.warnings {
         println!("warning: {w}");
+    }
+    for r in plan.risks.iter().filter(|r| r.kind != "nothing") {
+        println!("risk ({:?}): {}", r.level, r.message);
     }
     let cost = plan.cost;
     if cost.habs > 0 || cost.crystals > 0 || cost.potions > 0 {
@@ -423,6 +443,74 @@ fn read_build(path: &Path) -> Result<(String, String)> {
     Ok((text, name))
 }
 
+/// Where the launch file goes: the user's runtime directory, else the temporary directory
+/// (the file itself is readable by the user only).
+fn launch_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("leekwars-manager"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Opens a file or URL with the desktop's default handler (best effort).
+fn open_in_browser(target: &Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]);
+        c
+    } else {
+        Command::new("xdg-open")
+    };
+    command
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
+async fn serve(m: Manager, port: u16, no_open: bool, web_dir: Option<PathBuf>) -> Result<()> {
+    let read_only = m.is_read_only();
+    let options = manager_server::ServeOptions {
+        addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        web_dir: web_dir.or_else(manager_server::default_web_dir),
+    };
+    let server = manager_server::Server::bind(Arc::new(m), options).await?;
+    println!(
+        "leekwars-manager on {} ({}); Ctrl-C to stop",
+        server.base_url(),
+        if read_only {
+            "read-only: plans are dry runs"
+        } else {
+            "every account write is a plan to confirm"
+        }
+    );
+    if !server.serves_frontend() {
+        eprintln!("note: the web frontend is not built (`just web`, or --web-dir); the API runs");
+    }
+    println!("one-time launch link: {}", server.launch_url());
+    if !no_open {
+        match server.write_launch_file(&launch_dir()) {
+            Ok(file) => {
+                if let Err(e) = open_in_browser(&file) {
+                    eprintln!("could not open a browser ({e}): open the link above");
+                }
+            }
+            Err(e) => eprintln!("could not write the launch file ({e}): open the link above"),
+        }
+    }
+    server
+        .run(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let paths = match &cli.home {
         Some(home) => Paths::under(home),
@@ -430,7 +518,16 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let m = Manager::builder(paths).read_only(cli.read_only).build()?;
     let out = Out { json: cli.json };
+    if let Command::Serve {
+        port,
+        no_open,
+        web_dir,
+    } = cli.command
+    {
+        return serve(m, port, no_open, web_dir).await;
+    }
     match cli.command {
+        Command::Serve { .. } => unreachable!("handled above"),
         Command::Accounts { refresh } => {
             if refresh {
                 let mut summaries = Vec::new();

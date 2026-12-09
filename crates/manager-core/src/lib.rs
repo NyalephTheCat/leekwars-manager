@@ -1,7 +1,8 @@
 //! Application core of the Leek Wars account manager (unofficial).
 //!
-//! The single place for the manager's logic: the CLI (`lw`), and later the TUI, the local web
-//! app and the desktop shell, call a [`Manager`] and render what it returns.
+//! The single place for the manager's logic: the CLI (`lw`), the local web app
+//! (`manager-server`), and later the TUI and the desktop shell, call a [`Manager`] and render
+//! what it returns.
 //!
 //! - **Accounts**: discovered from `LEEKWARS_TOKEN_<NAME>` variables and the config; API keys
 //!   stay inside the manager (never serialised, logged or returned).
@@ -33,13 +34,19 @@ pub mod secrets;
 
 pub use accounts::AccountInfo;
 pub use error::{Error, Result};
-pub use features::ai::AiStatus;
-pub use features::fights::{AccountHarvest, HarvestReport};
+pub use features::ai::{AiHealth, AiStatus, LeekAi};
+pub use features::fights::{AccountHarvest, FightLine, HarvestReport};
+pub use features::forge::{AlterationLine, ComponentLine, ForgeCatalog, ForgePreview, Roll};
 pub use features::inventory::{InventoryReport, MarketLine, Stack};
-pub use features::leeks::{AccountSummary, ItemLine, LeekDetail, LeekSummary, StatLine};
+pub use features::leeks::{
+    AccountSummary, ItemLine, LeekDetail, LeekSummary, SavedLoadoutLine, StatLine,
+};
 pub use features::session::SessionStatus;
 pub use manager::{Manager, ManagerBuilder, Submitted};
-pub use plan::{Call, Change, Cost, Currency, Outcome, Plan, Request};
+pub use plan::{Call, Change, Cost, Currency, Outcome, Plan, Request, Risk, RiskLevel};
+
+/// Whether builds can be applied (compiled with the `lab` feature).
+pub const LAB: bool = cfg!(feature = "lab");
 
 pub use leekwars_api::Token;
 pub use manager_store::{Config, KeyScope, LogEntry, Paths, PlanState, PreApproval};

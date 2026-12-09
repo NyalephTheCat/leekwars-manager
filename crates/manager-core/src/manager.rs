@@ -184,7 +184,9 @@ impl Manager {
         self.accounts.values().map(Account::info).collect()
     }
 
-    pub(crate) fn now(&self) -> i64 {
+    /// The current time of the manager's clock (Unix seconds): what plan expiry is measured
+    /// against.
+    pub fn now(&self) -> i64 {
         self.clock.now()
     }
 
@@ -414,6 +416,8 @@ impl Manager {
         };
         let mut plan = Plan {
             id,
+            title: plan::title(&request, &draft),
+            risks: plan::risks(&request, &draft),
             action: request.action().to_owned(),
             accounts: request.accounts(),
             created_at: now,

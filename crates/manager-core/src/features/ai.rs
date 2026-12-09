@@ -38,6 +38,45 @@ impl AiStatus {
     }
 }
 
+/// The AI a leek runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeekAi {
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub name: String,
+    /// AI path, if any.
+    pub ai_path: Option<String>,
+    /// Whether the AI is in the deployed folder.
+    pub in_folder: bool,
+}
+
+/// The health of an account's AI deployment, from its AI tree (no file is read).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiHealth {
+    /// Account.
+    pub account: String,
+    /// Deployed folder.
+    pub folder: String,
+    /// Whether the account has the folder.
+    pub present: bool,
+    /// Files in the folder.
+    pub files: usize,
+    /// Files of the folder that do not compile on the site.
+    pub invalid: Vec<String>,
+    /// The AI of each leek.
+    pub leeks: Vec<LeekAi>,
+    /// Last pull recorded by the manager (Unix seconds).
+    pub last_deploy: Option<i64>,
+}
+
+impl AiHealth {
+    /// The folder is there, compiles, and every leek runs an AI from it.
+    pub fn healthy(&self) -> bool {
+        self.present && self.invalid.is_empty() && self.leeks.iter().all(|l| l.in_folder)
+    }
+}
+
 fn local_files(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, PathBuf>) -> Result<()> {
         let io = |e: std::io::Error| Error::Io {
@@ -78,6 +117,62 @@ fn normalise(code: &str) -> String {
 }
 
 impl Manager {
+    /// The health of an account's AI deployment: the folder is there, its files compile on
+    /// the site, every leek runs an AI from it. Reads the farmer and its AI tree only.
+    pub async fn ai_health(&self, account: &str, folder: &str) -> Result<AiHealth> {
+        let folder = folder_path(folder);
+        let client = self.reader(account).await?;
+        let farmer = client.farmer().await?;
+        let tree = match farmer.ai_tree.clone() {
+            Some(t) if !t.files.is_empty() || !t.folders.is_empty() => t,
+            _ => client.ai_tree().await?,
+        };
+        let prefix = format!("{folder}/");
+        let in_folder: Vec<_> = tree
+            .files
+            .iter()
+            .filter(|f| f.path.starts_with(&prefix))
+            .collect();
+        let mut leeks: Vec<LeekAi> = farmer
+            .leeks
+            .values()
+            .map(|l| {
+                let ai_path = tree
+                    .leek_ais
+                    .get(&l.id.to_string())
+                    .cloned()
+                    .or_else(|| l.ai_path.clone())
+                    .filter(|p| !p.is_empty());
+                LeekAi {
+                    leek: l.id,
+                    name: l.name.clone(),
+                    in_folder: ai_path.as_deref().is_some_and(|p| p.starts_with(&prefix)),
+                    ai_path,
+                }
+            })
+            .collect();
+        leeks.sort_by_key(|l| l.leek);
+        let last_deploy = self
+            .store()
+            .last_deploys()?
+            .into_iter()
+            .find(|d| d.account == account && d.folder == folder)
+            .map(|d| d.at);
+        Ok(AiHealth {
+            account: account.to_owned(),
+            present: tree.folders.iter().any(|f| f == &folder),
+            files: in_folder.len(),
+            invalid: in_folder
+                .iter()
+                .filter(|f| !f.valid)
+                .map(|f| f.path.clone())
+                .collect(),
+            leeks,
+            last_deploy,
+            folder,
+        })
+    }
+
     /// Compares the AI folder of each account with a local working tree (hidden files and
     /// directories such as `.git` are ignored). Reads only.
     pub async fn ai_status(

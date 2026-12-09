@@ -3,3 +3,4 @@ book/
 .env
 *.tmp
 *.sqlite
+crates/manager-web/dist/

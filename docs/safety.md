@@ -15,6 +15,8 @@ A front-end turns an action into a `Request` (`ai.pull`, `ai.assign`, `loadout.a
 - `changes`: what changes, before → after (capital per characteristic, weapons and chips
   added or removed, component slots, habs, potions, the leek's AI, a folder's branch…);
 - `warnings`, `cost` (habs, crystals, restat potions);
+- `title` (one line) and `risks` (what it spends, forge odds, session use; derived from the
+  plan, not part of its hash);
 - `inputs`: the account state the plan was computed from (only the fields that matter, so
   unrelated activity such as new fights does not invalidate it);
 - `input_hash`: SHA-256 of the canonical JSON (keys sorted) of the request, the inputs and
@@ -22,7 +24,8 @@ A front-end turns an action into a `Request` (`ai.pull`, `ai.assign`, `loadout.a
 
 Plans that break the game rules or the account's means are **refused at planning** (a build
 over the weapon slots, items the account does not own, not enough habs, no restat potion, an
-alteration that does not fit…). The plan is stored as `pending` and expires 15 minutes later.
+alteration that does not fit or whose break probability is above
+`[forge] max_break_percent`…). The plan is stored as `pending` and expires 15 minutes later.
 
 ## Confirm
 

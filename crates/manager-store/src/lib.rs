@@ -18,7 +18,9 @@ mod config;
 mod db;
 mod paths;
 
-pub use config::{AccountConfig, ApiConfig, Config, KeyScope, PreApproval, WorkspaceConfig};
+pub use config::{
+    AccountConfig, ApiConfig, Config, ForgeConfig, KeyScope, PreApproval, WorkspaceConfig,
+};
 pub use db::{AccountRow, DeployRow, LogEntry, PlanRow, PlanState, Store};
 pub use paths::Paths;
 

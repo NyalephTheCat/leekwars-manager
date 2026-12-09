@@ -248,7 +248,8 @@ async fn market_buy_with_crystals_needs_a_session() {
 
 #[tokio::test]
 async fn forge_alter_carries_the_preview() {
-    let e = env("").await;
+    // A cap above the preview's 60 % break probability.
+    let e = env("[forge]\nmax_break_percent = 70").await;
     Mock::given(method("POST"))
         .and(path("/api/component/alteration-preview"))
         .and(body_string(
@@ -282,8 +283,57 @@ async fn forge_alter_carries_the_preview() {
     assert!(changes.iter().any(|c| c.ends_with("breaks=60.0 %")));
     assert!(changes.iter().any(|c| c.contains("vitamin_d=3")));
     assert!(plan.warnings.iter().any(|w| w.contains("breaks")));
+    assert!(plan.title.starts_with("Alter "), "{}", plan.title);
+    assert!(
+        plan.risks
+            .iter()
+            .any(|r| r.kind == "break" && r.probability == Some(0.6))
+    );
     let sent = received(&e.server, "component/alter").await;
     assert_eq!(sent[0].1, "component_id=700&alterations=%7B%221%22%3A2%7D");
+}
+
+#[tokio::test]
+async fn forge_refuses_above_the_break_cap_and_previews() {
+    let e = env("").await;
+    Mock::given(method("POST"))
+        .and(path("/api/component/alteration-preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rolls": {"life": {"points": 20}}, "probability": 0.25,
+            "break_probability": 0.6, "fits": true
+        })))
+        .mount(&e.server)
+        .await;
+    expect_post(&e.server, "component/alter", 0).await;
+    // The default cap (2 %) is below the 60 % break probability.
+    let err = e
+        .manager
+        .plan(Request::ForgeAlter {
+            account: "alpha".into(),
+            component: 700,
+            alterations: vec![(1, 2)],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Refused(m) if m.contains("above the cap of 2 %")),
+        "{err}"
+    );
+    let preview = e
+        .manager
+        .forge_preview("alpha", 700, &[(1, 1), (1, 1)])
+        .await
+        .unwrap();
+    assert_eq!(preview.alterations, [(1, 2)]);
+    assert_eq!(preview.breaks, Some(0.6));
+    assert_eq!(preview.success, Some(0.25));
+    assert!(preview.fits);
+    assert!(preview.blocked.is_some());
+    assert_eq!(preview.rolls[0].stat, "life");
+    let catalog = e.manager.forge_catalog("alpha").await.unwrap();
+    assert_eq!(catalog.components[0].inventory_id, 700);
+    assert_eq!(catalog.max_break_percent, 2);
+    assert!(catalog.alterations.iter().any(|a| a.owned == 5));
 }
 
 #[tokio::test]
