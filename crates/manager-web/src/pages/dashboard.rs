@@ -144,6 +144,21 @@ fn dashboard_view(d: Dashboard) -> impl IntoView {
         .count();
     let total = d.accounts.len();
     let folder = d.ai_folder.clone();
+    if total == 0 {
+        return view! {
+            <div class="empty" role="status">
+                <p>"No account found."</p>
+                <p class="muted">
+                    "Accounts come from " <code>"LEEKWARS_TOKEN_<NAME>"</code>
+                    " variables (the server's environment, or the " <code>"env_file"</code>
+                    " named in " <code>"~/.config/leekwars-manager/config.toml"</code>
+                    ") and the config's " <code>"[accounts.<name>]"</code>
+                    " tables. Fix the config, then restart " <code>"lw serve"</code> "."
+                </p>
+            </div>
+        }
+        .into_any();
+    }
     view! {
         <p class="totals">
             {format!("{total} accounts · {leeks} leeks · {} habs", format::thousands(habs))}
@@ -151,6 +166,7 @@ fn dashboard_view(d: Dashboard) -> impl IntoView {
         </p>
         <div class="grid">{d.accounts.into_iter().map(account_card).collect_view()}</div>
     }
+    .into_any()
 }
 
 /// The accounts dashboard.

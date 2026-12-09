@@ -549,6 +549,14 @@ async fn run(cli: Cli) -> Result<()> {
                 })?;
             } else {
                 out.print(&m.accounts(), |accounts| {
+                    if accounts.is_empty() {
+                        eprintln!(
+                            "no account found: set LEEKWARS_TOKEN_<NAME> variables in the \
+                             environment, or `env_file = \"/path/to/.env\"` in \
+                             ~/.config/leekwars-manager/config.toml (or $LW_MANAGER_HOME), \
+                             or add [accounts.<name>] tables there"
+                        );
+                    }
                     for a in accounts {
                         println!(
                             "{:<12} key: {:<4} tier: {:<8} session: {}",
