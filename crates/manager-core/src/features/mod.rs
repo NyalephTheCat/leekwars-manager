@@ -2,6 +2,7 @@
 //! each write's plan.
 
 pub mod ai;
+pub mod boss;
 pub mod fights;
 pub mod forge;
 pub mod garden;
@@ -9,7 +10,9 @@ pub mod git;
 pub mod inventory;
 pub mod leeks;
 pub mod loadout;
+pub mod loot;
 pub mod market;
+pub mod reopt;
 pub mod session;
 pub mod share;
 pub mod tournament;
@@ -80,6 +83,24 @@ pub(crate) async fn draft(m: &Manager, request: &Request) -> Result<Draft> {
             policy,
             ..
         } => garden::fight_draft(m, account, target, *count, *policy).await,
+        Request::GardenBoss {
+            account,
+            boss,
+            participants,
+            count,
+            min_win,
+            ..
+        } => {
+            boss::boss_draft(
+                m,
+                account,
+                *boss,
+                participants,
+                *count,
+                f64::from(*min_win) / 1000.0,
+            )
+            .await
+        }
         Request::GardenBuyFights { account } => garden::buy_fights_draft(m, account).await,
         Request::LeekCapital {
             account,

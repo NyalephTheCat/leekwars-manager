@@ -14,20 +14,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use manager_store::{
-    All, FightCount, PlanState, Routine, RoutineEvent, RoutineRunRow, RoutineStep,
+    All, FightCount, PlanState, Portion, Routine, RoutineEvent, RoutineRunRow, RoutineStep,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{Error, Result};
+use crate::features::boss::{BossChoice, DEFAULT_MIN_WIN};
 use crate::features::garden::{FightTarget, OpponentPolicy, Pacing, fights_started};
+use crate::features::loot::{LootLine, Unlock};
+use crate::features::reopt::{PLANNER_MISSING, ReoptContext};
 use crate::features::tournament::{BR_MIN_LEVEL, Entrant};
 use crate::manager::Manager;
 use crate::plan::Request;
 
 /// The actions a routine step can have.
-pub const STEP_ACTIONS: [&str; 9] = [
+pub const STEP_ACTIONS: [&str; 11] = [
     "garden.fight",
+    "garden.boss",
+    "loadout.optimize",
     "garden.buy_fights",
     "leek.capital",
     "tournament.register",
@@ -232,6 +237,9 @@ pub struct Distribution {
     pub fights_left: u32,
     /// Of which kept unspent.
     pub keep: u32,
+    /// Of which reserved for the battle royale and boss fights (`keep_for`).
+    #[serde(default)]
+    pub reserved: u32,
     /// Fights per fighter.
     pub shares: Vec<Share>,
     /// How the shares were decided, when it is not obvious.
@@ -469,6 +477,32 @@ pub struct RoutineReport {
     pub steps: Vec<StepReport>,
     /// Counts.
     pub totals: RunTotals,
+    /// Leeks that levelled up in the run's fights.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_ups: Vec<LevelUp>,
+    /// What the accounts' possessions gained or lost over the run (fights' drops, and
+    /// whatever else the run's plans bought or used).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot: Vec<LootLine>,
+    /// What the run made usable (new items, possible crafts), per leek: these leeks are
+    /// flagged for re-optimisation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocks: Vec<Unlock>,
+}
+
+/// A leek that levelled up in a fight of the run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelUp {
+    /// Account.
+    pub account: String,
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub name: String,
+    /// Level before.
+    pub from: u16,
+    /// Level after.
+    pub to: u16,
 }
 
 impl RoutineReport {
@@ -581,27 +615,38 @@ fn garden_summary(step: &RoutineStep, accounts: &str) -> String {
     {
         last.push_str(&format!(" (keep {k})"));
     }
+    if let Some(k) = &step.keep_for
+        && !k.is_empty()
+    {
+        parts.push(format!(
+            "reserved: {}",
+            reserves_text(k.br.unwrap_or(0), k.boss.unwrap_or(0))
+        ));
+    }
     if step.team {
         parts.push(format!(
-            "and team fights{}",
+            "and team fights{}{}",
+            step.team_share
+                .map(|s| format!(" ({s} of them)"))
+                .unwrap_or_default(),
             step.team_keep
                 .map(|k| format!(" (keep {k})"))
                 .unwrap_or_default()
         ));
-    } else if target == "team"
-        && let Some(k) = step.team_keep
-    {
-        parts.push(format!("team keep {k}"));
+    } else if target == "team" {
+        if let Some(k) = step.team_keep {
+            parts.push(format!("team keep {k}"));
+        }
+        if let Some(share) = step.team_share {
+            parts.push(format!("team share {share}"));
+        }
     }
     parts.push(format!(
         "opponents: {}",
         step.policy.as_deref().unwrap_or("weakest")
     ));
     if step.policy.as_deref() != Some("batch") {
-        parts.push(format!(
-            "pacing: {}",
-            step.pacing.as_deref().unwrap_or("wait")
-        ));
+        parts.push(pacing_text(step));
     }
     parts.push(accounts.to_owned());
     if behavior.is_some_and(|b| b != "farmer") || (behavior.is_none() && target == "solo") {
@@ -610,11 +655,58 @@ fn garden_summary(step: &RoutineStep, accounts: &str) -> String {
     parts.join(" · ")
 }
 
+/// `br 2, boss 5`.
+fn reserves_text(br: u32, boss: u32) -> String {
+    let mut parts = Vec::new();
+    if br > 0 {
+        parts.push(format!("battle royale {br}"));
+    }
+    if boss > 0 {
+        parts.push(format!("boss {boss}"));
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn pacing_text(step: &RoutineStep) -> String {
+    let pacing = step.pacing.as_deref().unwrap_or("wait");
+    if pacing == "wait" && step.stop_on_level_up != Some(false) {
+        "pacing: wait (stop on level-up)".to_owned()
+    } else {
+        format!("pacing: {pacing}")
+    }
+}
+
 fn step_summary(step: &RoutineStep) -> String {
     let accounts = format!("accounts: {}", list(&step.accounts));
     match step.action.as_str() {
         "garden.fight" => garden_summary(step, &accounts),
         "garden.buy_fights" => format!("the 50-fight pack for habs · {accounts}"),
+        "garden.boss" => format!(
+            "{} · bosses: {} · at least {} to win · {} · {}{accounts} · leeks: {}",
+            match step.fights {
+                None => "1 boss fight per account".to_owned(),
+                Some(FightCount::Count(n)) => format!("{n} boss fights per account"),
+                Some(FightCount::All(_)) => "every garden fight left on bosses".to_owned(),
+            },
+            list(&step.bosses),
+            step.min_win.map_or_else(
+                || format!("{:.0}%", DEFAULT_MIN_WIN * 100.0),
+                |p| p.to_string()
+            ),
+            pacing_text(step),
+            step.keep
+                .map(|k| format!("keep {k} · "))
+                .unwrap_or_default(),
+            list(&step.leeks)
+        ),
+        "loadout.optimize" => format!(
+            "re-optimise the flagged leeks (level-ups, new items) · {accounts} · leeks: {}",
+            list(&step.leeks)
+        ),
         "leek.capital" => format!(
             "unspent capital → {} · {accounts} · leeks: {}",
             step.stat.as_deref().unwrap_or("?"),
@@ -677,6 +769,22 @@ fn check_garden(step: &RoutineStep) -> Vec<String> {
     }
     if step.team_keep.is_some() && !step.team && target != "team" {
         problems.push("`team_keep` applies with `team = true` or `target = \"team\"`".into());
+    }
+    if step.team_share.is_some() {
+        if !step.team && target != "team" {
+            problems.push("`team_share` applies with `team = true` or `target = \"team\"`".into());
+        } else if target == "team" && matches!(step.fights, Some(FightCount::Count(_))) {
+            problems.push(
+                "give `fights` (team fights per composition) or `team_share`, not both".into(),
+            );
+        }
+    }
+    if step.stop_on_level_up == Some(true)
+        && (step.pacing.as_deref() == Some("fast") || step.policy.as_deref() == Some("batch"))
+    {
+        problems.push(
+            "`stop_on_level_up` needs `pacing = \"wait\"` (each fight's result is read)".into(),
+        );
     }
     let Some(behavior) = &step.behavior else {
         if target != "solo" && !step.leeks.is_empty() {
@@ -746,6 +854,28 @@ fn check_garden(step: &RoutineStep) -> Vec<String> {
     problems
 }
 
+/// What is wrong with a `garden.boss` step's options.
+fn check_boss(step: &RoutineStep) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(Portion::Count(_)) = step.min_win {
+        problems
+            .push("`min_win` is a probability: a fraction (0.8) or a percentage (\"80%\")".into());
+    }
+    if step.fights == Some(FightCount::Count(0)) {
+        problems.push("0 fights".into());
+    }
+    if let Some(pacing) = &step.pacing {
+        if let Err(e) = pacing.parse::<Pacing>() {
+            problems.push(e);
+        } else if pacing == "fast" && step.stop_on_level_up == Some(true) {
+            problems.push(
+                "`stop_on_level_up` needs `pacing = \"wait\"` (each fight's result is read)".into(),
+            );
+        }
+    }
+    problems
+}
+
 /// What is wrong with a routine (empty when it can run).
 pub fn check_routine(routine: &Routine) -> Vec<String> {
     let mut problems = Vec::new();
@@ -774,6 +904,8 @@ pub fn check_routine(routine: &Routine) -> Vec<String> {
             continue;
         }
         let garden = action == "garden.fight";
+        let boss = action == "garden.boss";
+        let fights = garden || boss;
         let tournament = action.starts_with("tournament.");
         let mut not_for = |set: bool, option: &str| {
             if set {
@@ -781,15 +913,23 @@ pub fn check_routine(routine: &Routine) -> Vec<String> {
             }
         };
         not_for(!garden && step.target.is_some(), "target");
-        not_for(!garden && step.fights.is_some(), "fights");
-        not_for(!garden && step.keep.is_some(), "keep");
+        not_for(!fights && step.fights.is_some(), "fights");
+        not_for(!fights && step.keep.is_some(), "keep");
         not_for(!garden && step.policy.is_some(), "policy");
         not_for(!garden && step.behavior.is_some(), "behavior");
         not_for(!garden && !step.weights.is_empty(), "weights");
         not_for(!garden && !step.todo.is_empty(), "todo");
         not_for(!garden && step.team, "team");
         not_for(!garden && step.team_keep.is_some(), "team_keep");
-        not_for(!garden && step.pacing.is_some(), "pacing");
+        not_for(!garden && step.team_share.is_some(), "team_share");
+        not_for(!garden && step.keep_for.is_some(), "keep_for");
+        not_for(!fights && step.pacing.is_some(), "pacing");
+        not_for(
+            !fights && step.stop_on_level_up.is_some(),
+            "stop_on_level_up",
+        );
+        not_for(!boss && !step.bosses.is_empty(), "bosses");
+        not_for(!boss && step.min_win.is_some(), "min_win");
         not_for(action != "leek.capital" && step.stat.is_some(), "stat");
         not_for(!tournament && !step.entrants.is_empty(), "entrants");
         not_for(action != "ai.pull" && step.folder.is_some(), "folder");
@@ -802,6 +942,9 @@ pub fn check_routine(routine: &Routine) -> Vec<String> {
         );
         if garden {
             problems.extend(check_garden(step).into_iter().map(|p| format!("{at}: {p}")));
+        }
+        if boss {
+            problems.extend(check_boss(step).into_iter().map(|p| format!("{at}: {p}")));
         }
         if action == "leek.capital" {
             match step.stat.as_deref() {
@@ -832,6 +975,18 @@ pub fn day_of(now: i64, timezone: &str) -> Result<String> {
         .map_err(|e| Error::Config(format!("[daily] timezone `{timezone}`: {e}")))?;
     let ts = jiff::Timestamp::from_second(now).map_err(|e| Error::Config(e.to_string()))?;
     Ok(ts.to_zoned(tz).date().to_string())
+}
+
+/// The start (Unix seconds) of the calendar day of a time in a time zone.
+pub fn day_start(now: i64, timezone: &str) -> Result<i64> {
+    let tz = jiff::tz::TimeZone::get(timezone)
+        .map_err(|e| Error::Config(format!("[daily] timezone `{timezone}`: {e}")))?;
+    let ts = jiff::Timestamp::from_second(now).map_err(|e| Error::Config(e.to_string()))?;
+    let start = ts
+        .to_zoned(tz)
+        .start_of_day()
+        .map_err(|e| Error::Config(e.to_string()))?;
+    Ok(start.timestamp().as_second())
 }
 
 /// What a step needs from the store about today.
@@ -877,7 +1032,16 @@ struct Run<'a> {
     today: Today,
     /// Fights harvested into the corpus.
     harvested: std::sync::atomic::AtomicUsize,
+    /// Leeks that levelled up in this run: (account, leek) → (name, from, to).
+    leveled: std::sync::Mutex<Leveled>,
+    /// The loot of the fight plans the run executed.
+    loot: std::sync::Mutex<Vec<LootLine>>,
+    /// What they unlocked.
+    unlocks: std::sync::Mutex<Vec<Unlock>>,
 }
+
+/// Leeks that levelled up in a run: (account, leek) → (name, from, to).
+type Leveled = BTreeMap<(String, u64), (String, u16, u16)>;
 
 fn refusal(e: &Error) -> bool {
     matches!(
@@ -1019,6 +1183,15 @@ impl Run<'_> {
                 r.preapproval = s.plan.preapproval.clone();
                 match s.outcome {
                     Some(o) => {
+                        let ups = self.note_level_ups(&s.plan, &o);
+                        self.loot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(o.loot.iter().cloned());
+                        self.unlocks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(o.unlocks.iter().cloned());
                         r.fights = fights_started(&s.plan, &o);
                         r.state = if o.state == PlanState::Executed {
                             ItemState::Executed
@@ -1034,8 +1207,9 @@ impl Run<'_> {
                                     .map(|e| format!("call {}: {e}", c.call + 1))
                             })
                             .collect();
+                        let mut notes = Vec::new();
                         if !failures.is_empty() {
-                            r.message = Some(if s.plan.action == "garden.fight" {
+                            notes.push(if s.plan.cost.fights > 0 {
                                 format!(
                                     "{} of {} fights started; {}",
                                     r.fights,
@@ -1045,6 +1219,19 @@ impl Run<'_> {
                             } else {
                                 failures.join("; ")
                             });
+                        }
+                        match &o.stopped {
+                            Some(why) => notes.push(format!(
+                                "{} of {} fights started; {why}",
+                                r.fights, s.plan.cost.fights
+                            )),
+                            None if !ups.is_empty() => {
+                                notes.push(format!("levelled up: {}", ups.join(", ")));
+                            }
+                            None => {}
+                        }
+                        if !notes.is_empty() {
+                            r.message = Some(notes.join("; "));
                         }
                     }
                     None => {
@@ -1069,6 +1256,77 @@ impl Run<'_> {
         }
         self.record(&r)?;
         Ok(r)
+    }
+
+    /// Notes the level-ups a plan's fights reported (see `Manager::execute`); in words.
+    fn note_level_ups(
+        &self,
+        plan: &crate::plan::Plan,
+        outcome: &crate::plan::Outcome,
+    ) -> Vec<String> {
+        let account = plan.accounts.first().cloned().unwrap_or_default();
+        let mut words = Vec::new();
+        let mut leveled = self
+            .leveled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for r in &outcome.results {
+            for u in r
+                .response
+                .get("level_ups")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let num = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
+                let (Some(leek), Some(from), Some(to)) = (num("leek"), num("from"), num("to"))
+                else {
+                    continue;
+                };
+                let name = u
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (from, to) = (
+                    u16::try_from(from).unwrap_or(0),
+                    u16::try_from(to).unwrap_or(0),
+                );
+                words.push(format!("{name} {from} → {to}"));
+                leveled
+                    .entry((account.clone(), leek))
+                    .and_modify(|e| e.2 = e.2.max(to))
+                    .or_insert((name, from, to));
+            }
+        }
+        words
+    }
+
+    /// Why a fighter's fights stop in this run: one of its leeks levelled up earlier.
+    fn level_stop(&self, account: &str, target: &FightTarget) -> Option<String> {
+        let leveled = self
+            .leveled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ups: Vec<String> = leveled
+            .iter()
+            .filter(|((a, leek), _)| {
+                a == account
+                    && match target {
+                        FightTarget::Solo { leek: l } => l == leek,
+                        FightTarget::Farmer => true,
+                        // The compositions' leeks are not known here.
+                        FightTarget::Team { .. } => false,
+                    }
+            })
+            .map(|(_, (name, from, to))| format!("{name} {from} → {to}"))
+            .collect();
+        (!ups.is_empty()).then(|| {
+            format!(
+                "{}: fights stopped (levelled up in this run)",
+                ups.join(", ")
+            )
+        })
     }
 
     fn accounts(&self, step: &RoutineStep) -> Result<Vec<String>> {
@@ -1099,6 +1357,8 @@ impl Run<'_> {
                     .await
             }
             "garden.buy_fights" => self.buy_fights(index, step, &mut report.items).await,
+            "garden.boss" => self.boss(index, step, &mut report.items).await,
+            "loadout.optimize" => self.optimize(index, step, &mut report.items).await,
             "leek.capital" => self.capital(index, step, &mut report.items).await,
             "tournament.register" | "tournament.unregister" => {
                 self.tournament(index, step, &mut report.items).await
@@ -1164,7 +1424,12 @@ impl Run<'_> {
             .map_err(Error::Config)?
             .unwrap_or_default();
         let kind: &str = behavior.map_or(target, |b| b.as_str());
+        let stop_on_level_up = step.stop_on_level_up.unwrap_or(true)
+            && pacing == Pacing::Wait
+            && policy != OpponentPolicy::Batch;
         let keep = step.keep.unwrap_or(0);
+        let keep_for = step.keep_for.clone().unwrap_or_default();
+        let reserved = keep_for.total();
         let team_keep = step.team_keep.unwrap_or(0);
         let fights = step.fights.unwrap_or(FightCount::All(All::All));
         let batch = |n: u32| {
@@ -1227,16 +1492,24 @@ impl Run<'_> {
                 }
             };
             let left = u32::try_from(garden.fights.max(0)).unwrap_or(0);
-            let mut pool = left.saturating_sub(keep);
+            let mut pool = left.saturating_sub(keep).saturating_sub(reserved);
             let mut wanted: Vec<(String, String, FightTarget, u32)> = Vec::new();
             let mut dist = Distribution {
                 account: account.clone(),
                 behavior: kind.to_owned(),
                 fights_left: left,
                 keep,
+                reserved: reserved.min(left.saturating_sub(keep)),
                 shares: Vec::new(),
                 note: None,
             };
+            let mut notes: Vec<String> = Vec::new();
+            if reserved > 0 {
+                notes.push(format!(
+                    "reserved: {}",
+                    reserves_text(keep_for.br.unwrap_or(0), keep_for.boss.unwrap_or(0))
+                ));
+            }
             let solo_key = |id: u64| format!("{index}:{account}:solo:{id}");
             let farmer_key = format!("{index}:{account}:farmer");
             let leeks = Self::select_leeks(step, &farmer);
@@ -1372,12 +1645,21 @@ impl Run<'_> {
                         continue;
                     }
                     let key = format!("{index}:team:{}", c.id);
-                    let left = u32::try_from(c.fights.max(0))
-                        .unwrap_or(0)
-                        .saturating_sub(team_keep);
-                    let n = match (target, fights) {
-                        ("team", FightCount::Count(n)) => {
+                    let site_left = u32::try_from(c.fights.max(0)).unwrap_or(0);
+                    let left = site_left.saturating_sub(team_keep);
+                    let n = match (target, fights, step.team_share) {
+                        ("team", FightCount::Count(n), _) => {
                             n.saturating_sub(self.fights_today(&key)).min(left)
+                        }
+                        (_, _, Some(share)) => {
+                            // A share of the day's team fights: those left plus those this
+                            // step started today.
+                            let day = site_left + self.fights_today(&key);
+                            notes.push(format!("team {}: {share} of {day}", c.name));
+                            share
+                                .of(day)
+                                .saturating_sub(self.fights_today(&key))
+                                .min(left)
                         }
                         _ => left,
                     };
@@ -1403,10 +1685,23 @@ impl Run<'_> {
                     fights: batch(*n),
                 });
             }
+            if !notes.is_empty() {
+                dist.note = Some(match dist.note.take() {
+                    Some(n) => format!("{n}; {}", notes.join("; ")),
+                    None => notes.join("; "),
+                });
+            }
             distributions.push(dist);
             for (key, title, fight_target, n) in wanted {
                 let mut r = self.item(key, Some(&account), title);
                 let n = batch(n);
+                if n > 0
+                    && let Some(why) = self.level_stop(&account, &fight_target)
+                {
+                    r.message = Some(why);
+                    items.push(r);
+                    continue;
+                }
                 if n == 0 {
                     let done = self.fights_today(&r.item);
                     r.state = if done > 0 {
@@ -1431,6 +1726,7 @@ impl Run<'_> {
                     count: n,
                     policy,
                     pacing,
+                    stop_on_level_up,
                 };
                 items.push(self.request(r, request).await?);
             }
@@ -1465,6 +1761,224 @@ impl Run<'_> {
                 account: account.clone(),
             };
             items.push(self.request(r, request).await?);
+        }
+        Ok(())
+    }
+
+    async fn boss(
+        &self,
+        index: usize,
+        step: &RoutineStep,
+        items: &mut Vec<ItemReport>,
+    ) -> Result<()> {
+        let min_win = match step.min_win {
+            Some(Portion::PerMille(p)) => p,
+            _ => (DEFAULT_MIN_WIN * 1000.0).round() as u32,
+        };
+        let pacing: Pacing = step
+            .pacing
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(Error::Config)?
+            .unwrap_or_default();
+        let stop_on_level_up = step.stop_on_level_up.unwrap_or(true) && pacing == Pacing::Wait;
+        let keep = step.keep.unwrap_or(0);
+        for account in self.accounts(step)? {
+            let key = format!("{index}:{account}:boss");
+            let mut r = self.item(key.clone(), Some(&account), "boss fights".into());
+            let done = self.fights_today(&key);
+            let wanted = match step.fights {
+                None => Some(1u32.saturating_sub(done)),
+                Some(FightCount::Count(n)) => Some(n.saturating_sub(done)),
+                Some(FightCount::All(_)) => None,
+            };
+            if wanted == Some(0) {
+                r.state = ItemState::Done;
+                r.message = Some(format!("{done} boss fights started today"));
+                items.push(r);
+                continue;
+            }
+            let exclude: Vec<u64> = self
+                .leveled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .filter(|(a, _)| *a == account)
+                .map(|(_, l)| *l)
+                .collect();
+            let options = match self
+                .m
+                .boss_options_excluding(&account, &step.leeks, &step.bosses, &exclude)
+                .await
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    r.state = if refusal(&e) {
+                        ItemState::Refused
+                    } else {
+                        ItemState::Error
+                    };
+                    r.message = Some(e.to_string());
+                    self.record(&r)?;
+                    items.push(r);
+                    continue;
+                }
+            };
+            let pool = options.fights_left.saturating_sub(keep);
+            let n = wanted.map_or(pool, |w| w.min(pool));
+            let threshold = f64::from(min_win) / 1000.0;
+            let estimates = options
+                .choices
+                .iter()
+                .map(choice_text)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let Some(best) = options
+                .choices
+                .iter()
+                .find(|c| c.estimate.probability + 1e-9 >= threshold)
+            else {
+                r.message = Some(if options.choices.is_empty() {
+                    "no boss or no leek to fight it".to_owned()
+                } else {
+                    format!("no boss reaches {:.0} % ({estimates})", threshold * 100.0)
+                });
+                self.record(&r)?;
+                items.push(r);
+                continue;
+            };
+            if n == 0 {
+                r.message = Some(format!(
+                    "no garden fight left for it ({} left, {keep} kept)",
+                    options.fights_left
+                ));
+                self.record(&r)?;
+                items.push(r);
+                continue;
+            }
+            r.title = format!("boss fights: {}", choice_text(best));
+            let request = Request::GardenBoss {
+                account: account.clone(),
+                boss: best.boss.id,
+                participants: best.participants.iter().map(|l| l.id).collect(),
+                count: n,
+                min_win,
+                pacing,
+                stop_on_level_up,
+            };
+            let mut report = self.request(r, request).await?;
+            if report.message.is_none() {
+                report.message = Some(format!("estimates: {estimates}"));
+            }
+            items.push(report);
+        }
+        Ok(())
+    }
+
+    async fn optimize(
+        &self,
+        index: usize,
+        step: &RoutineStep,
+        items: &mut Vec<ItemReport>,
+    ) -> Result<()> {
+        let all = step.leeks.is_empty() || step.leeks.iter().any(|l| l == "*");
+        for account in self.accounts(step)? {
+            let mut by_leek: BTreeMap<u64, (String, Vec<String>)> = BTreeMap::new();
+            for f in self.m.reopt_flags(Some(&account))? {
+                if all
+                    || step
+                        .leeks
+                        .iter()
+                        .any(|k| *k == f.leek.to_string() || k.eq_ignore_ascii_case(&f.leek_name))
+                {
+                    let e = by_leek
+                        .entry(f.leek)
+                        .or_insert_with(|| (f.leek_name.clone(), Vec::new()));
+                    e.1.push(f.reason);
+                }
+            }
+            if by_leek.is_empty() {
+                let mut r = self.item(
+                    format!("{index}:{account}"),
+                    Some(&account),
+                    "re-optimise flagged leeks".into(),
+                );
+                r.message = Some("no leek flagged".into());
+                items.push(r);
+                continue;
+            }
+            for (leek, (name, reasons)) in by_leek {
+                let mut r = self.item(
+                    format!("{index}:{account}:{leek}"),
+                    Some(&account),
+                    format!("re-optimise {name} ({})", reasons.join(", ")),
+                );
+                let Some(optimizer) = self.m.optimizer() else {
+                    r.state = ItemState::Refused;
+                    r.message = Some(PLANNER_MISSING.into());
+                    self.record(&r)?;
+                    items.push(r);
+                    continue;
+                };
+                let ctx = async {
+                    let client = self.m.reader(&account).await?;
+                    let private: serde_json::Value = client
+                        .get(
+                            &format!("leek/get-private/{leek}"),
+                            leekwars_api::CachePolicy::Bypass,
+                        )
+                        .await?;
+                    let inventory = self.m.inventory(&account, false).await?.to_lab_json();
+                    Ok::<_, Error>(ReoptContext {
+                        account: account.clone(),
+                        leek,
+                        leek_name: name.clone(),
+                        reasons: reasons.clone(),
+                        leek_private: private,
+                        inventory,
+                    })
+                }
+                .await;
+                let ctx = match ctx {
+                    Ok(c) => c,
+                    Err(e) => {
+                        r.state = ItemState::Error;
+                        r.message = Some(e.to_string());
+                        items.push(r);
+                        continue;
+                    }
+                };
+                match optimizer.reoptimize(&ctx) {
+                    Err(e) => {
+                        r.state = ItemState::Error;
+                        r.message = Some(format!("planner `{}`: {e}", optimizer.name()));
+                        self.record(&r)?;
+                        items.push(r);
+                    }
+                    Ok(None) => {
+                        r.message = Some(format!(
+                            "planner `{}`: the current build stays the best",
+                            optimizer.name()
+                        ));
+                        if !self.options.dry_run {
+                            self.m.clear_reopt(&account, leek)?;
+                        }
+                        self.record(&r)?;
+                        items.push(r);
+                    }
+                    Ok(Some(build)) => {
+                        let request = Request::LoadoutApply {
+                            account: account.clone(),
+                            leek,
+                            build: build.build,
+                            build_name: build.build_name,
+                        };
+                        // Applying the build clears the flag (`Manager::after_execution`).
+                        items.push(self.request(r, request).await?);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1757,6 +2271,22 @@ impl Run<'_> {
     }
 }
 
+/// `nasu_samurai with A (L120), B (L99): 80 % (history: …)`.
+fn choice_text(c: &BossChoice) -> String {
+    format!(
+        "{} with {}: {:.0} % ({}: {})",
+        c.boss.name,
+        c.participants
+            .iter()
+            .map(|l| format!("{} (L{})", l.name, l.level))
+            .collect::<Vec<_>>()
+            .join(", "),
+        c.estimate.probability * 100.0,
+        c.estimate.method,
+        c.estimate.evidence
+    )
+}
+
 impl Manager {
     /// Today in the `[daily] timezone` (`YYYY-MM-DD`).
     pub fn routine_day(&self) -> Result<String> {
@@ -1856,11 +2386,35 @@ impl Manager {
             options,
             today: Today::from_events(&events),
             harvested: std::sync::atomic::AtomicUsize::new(0),
+            leveled: std::sync::Mutex::new(BTreeMap::new()),
+            loot: std::sync::Mutex::new(Vec::new()),
+            unlocks: std::sync::Mutex::new(Vec::new()),
         };
         let mut steps = Vec::new();
         for (i, step) in routine.steps.iter().enumerate() {
             steps.push(run.step(i, step).await);
         }
+        let loot = run
+            .loot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unlocks = run
+            .unlocks
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let level_ups = run
+            .leveled
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_iter()
+            .map(|((account, leek), (name, from, to))| LevelUp {
+                account,
+                leek,
+                name,
+                from,
+                to,
+            })
+            .collect();
         let mut totals = RunTotals {
             harvested: run.harvested.into_inner(),
             ..RunTotals::default()
@@ -1894,6 +2448,9 @@ impl Manager {
             finished_at: self.now(),
             steps,
             totals,
+            level_ups,
+            loot,
+            unlocks,
         };
         if !options.dry_run {
             self.store().add_routine_run(&RoutineRunRow {
@@ -2023,6 +2580,8 @@ mod tests {
         assert_eq!(day_of(t, "UTC").unwrap(), "2027-01-01");
         assert_eq!(day_of(t, "Europe/Paris").unwrap(), "2027-01-02");
         assert!(day_of(t, "Mars/Olympus").is_err());
+        assert_eq!(day_start(t, "UTC").unwrap(), 1_798_761_600);
+        assert_eq!(day_start(t, "Europe/Paris").unwrap(), 1_798_844_400);
     }
 
     #[test]

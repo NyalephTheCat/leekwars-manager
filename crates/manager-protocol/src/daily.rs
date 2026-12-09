@@ -216,6 +216,81 @@ pub struct DailyStatus {
     pub leeks: Vec<LeekDaily>,
     /// Team compositions.
     pub compositions: Vec<CompositionDaily>,
+    /// Leeks flagged for re-optimisation, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reopt: Vec<ReoptLine>,
+    /// What the possessions gained today over the manager's fight plans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot_today: Vec<LootLine>,
+    /// What today's fights dropped, from their reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drops_today: Vec<LootLine>,
+}
+
+/// A leek flagged for re-optimisation (it levelled up, or got an item or a craft it could
+/// use).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReoptLine {
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub leek_name: String,
+    /// Why.
+    pub reason: String,
+    /// Since when (Unix seconds).
+    pub at: i64,
+}
+
+/// Items gained (or spent) by an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LootLine {
+    /// Account.
+    pub account: String,
+    /// Template.
+    pub template: i32,
+    /// Name.
+    pub name: String,
+    /// Copies (negative: spent).
+    pub quantity: i64,
+}
+
+impl LootLine {
+    /// `name +2 · other −1`.
+    pub fn text(lines: &[LootLine]) -> String {
+        lines
+            .iter()
+            .map(|l| format!("{} {:+}", l.name, l.quantity))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Something new a leek could use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unlock {
+    /// Account.
+    pub account: String,
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub leek_name: String,
+    /// What.
+    pub reason: String,
+}
+
+/// A leek that levelled up in a fight of a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelUp {
+    /// Account.
+    pub account: String,
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub name: String,
+    /// Level before.
+    pub from: u16,
+    /// Level after.
+    pub to: u16,
 }
 
 /// How a routine is run (body of `POST /api/routines/{name}/run`).
@@ -340,6 +415,9 @@ pub struct Distribution {
     pub fights_left: u32,
     /// Of which kept unspent.
     pub keep: u32,
+    /// Of which reserved for the battle royale and boss fights.
+    #[serde(default)]
+    pub reserved: u32,
     /// Fights per fighter.
     pub shares: Vec<Share>,
     /// How the shares were decided.
@@ -410,6 +488,15 @@ pub struct RoutineReport {
     pub steps: Vec<StepReport>,
     /// Counts.
     pub totals: RunTotals,
+    /// Leeks that levelled up in the run's fights.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_ups: Vec<LevelUp>,
+    /// What the possessions gained or lost over the run's fight plans.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot: Vec<LootLine>,
+    /// What the run made usable, per leek (flagged for re-optimisation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocks: Vec<Unlock>,
 }
 
 /// A step as listed.

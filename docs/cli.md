@@ -23,9 +23,11 @@ the id to confirm.
 | `lw git checkout <folder> <branch> --account A` | plan a checkout (session) |
 | `lw git status <folder> --account A` | `git/status` (session) |
 | `lw fights harvest [--account A]… [--dir D] [--limit N]` | add missing finished fights to the corpus, incrementally (a queue in the store keeps what is left for the next run) |
-| `lw daily [--account A]…` | fights left (garden, team, battle royale) and tournament / battle royale registrations |
+| `lw daily [--account A]…` | fights left (garden, team, battle royale), tournament / battle royale registrations, leeks flagged for re-optimisation and today's loot |
 | `lw garden opponents --account A (--leek L \| --farmer \| --composition C)` | the opponents the garden offers now |
-| `lw garden fight --account A (--leek L \| --farmer \| --composition C) [--count N] [--policy P] [--pacing wait\|fast]` | plan garden fights; each opponent is chosen when its fight starts (`weakest`, `suggested`, `strongest`, `random`, `predictor`, `batch`); `wait` (default) lets each fight be generated before the next |
+| `lw garden fight --account A (--leek L \| --farmer \| --composition C) [--count N] [--policy P] [--pacing wait\|fast] [--through-level-ups]` | plan garden fights; each opponent is chosen when its fight starts (`weakest`, `suggested`, `strongest`, `random`, `predictor`, `batch`); `wait` (default) lets each fight be generated before the next and stops when a leek levels up |
+| `lw garden bosses --account A [--leek L]… [--boss B]…` | the best set of leeks per boss and the estimated odds (reads only) |
+| `lw garden boss --account A --boss B --leek L… [--count N] [--min-win P] [--pacing wait\|fast] [--through-level-ups]` | plan boss fights (one garden fight each), refused below the estimated odds asked (default 0.8) |
 | `lw garden buy-fights --account A` | plan buying the 50-fight pack with habs and using it (an `account` key) |
 | `lw tournament register\|unregister --account A [--leek L]… [--farmer] [--composition C]…` | plan tournament (un)registrations |
 | `lw br register\|unregister --account A [--leek L]…` | plan automatic battle royale (un)registrations (session) |

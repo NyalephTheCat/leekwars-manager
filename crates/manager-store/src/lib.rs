@@ -19,12 +19,12 @@ mod db;
 mod paths;
 
 pub use config::{
-    AccountConfig, All, ApiConfig, Config, DailyConfig, FightCount, ForgeConfig, KeyScope,
-    PreApproval, Routine, RoutineStep, WorkspaceConfig,
+    AccountConfig, All, ApiConfig, Config, DailyConfig, FightCount, ForgeConfig, KeepFor, KeyScope,
+    Portion, PreApproval, Routine, RoutineStep, WorkspaceConfig,
 };
 pub use db::{
-    AccountRow, DeployRow, LogEntry, PlanRow, PlanState, QueuedFight, RoutineEvent, RoutineRunRow,
-    Store,
+    AccountRow, DeployRow, LogEntry, LootRow, PlanRow, PlanState, QueuedFight, ReoptFlag,
+    RoutineEvent, RoutineRunRow, Store,
 };
 pub use paths::Paths;
 

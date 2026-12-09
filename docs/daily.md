@@ -25,9 +25,19 @@ tournament endpoint below; the automatic battle royale is **session-only**.
 | Farmer tournament | `POST farmer/register-tournament`, `farmer/unregister-tournament` | player | the farmer needs two leeks; state: `tournament.registered` of the farmer |
 | Team tournament | `POST team/register-tournament`, `team/unregister-tournament` (`composition_id`) | player | state: `garden/get`'s `tournaments.compositions` |
 | Automatic battle royale | `POST leek/register-auto-br`, `leek/unregister-auto-br` (`leek_id`) | **session** | level 20 or more, farmer with `br_enabled`; state: `auto_br` of `leek/get-private` |
+| Garden battle royale | websocket (`ARENA_REGISTER`…) | session | 10 to 20 players; **costs one garden fight** when it starts (the official client takes it from `garden.fights`); the automatic one (every two hours, 9:15 to 23:15) does not seem to |
+| Bosses | `GET boss/get-all` | base | `id`, `name`, `level`: Nasu Samurai (1, L100), Fennel King (2, L200), Evil Pumpkin (3, L300), Fennel & Pumpkin (1023, L300, event) |
+| Boss fight | `POST garden/start-boss-fight` (`boss_id`, `participants`: JSON array of the account's leek ids) | player | **one garden fight** per farmer, whatever the number of leeks (at most 8 in a squad); no boss counter, cooldown or level requirement found; the answer may not name the fight (it is then the newest boss fight of the farmer's `fight_history`); squads with other farmers are websocket-only; `-batch` (`count`) is LW+ only |
+| A fight's rewards | `GET fight/get/<fight>` | base | `report.leeks1`/`leeks2` (`report.leeks` in a battle royale): each leek's `level` after the fight, `xp`, `cur_xp`, `prev_xp`, `next_xp`, `money` (habs) and `resources` (dropped items, template → quantity) |
+| Inventory | `farmer/get-from-token` | player | free copies of `weapons`, `chips`, `components`, `resources`, `schemes`, `potions`…; worn copies only in each leek's `leek/get-private` |
+
+No loot table is published. Drops seen in boss fights: Nasu (flower, wrench, eggplant flesh,
+topaz, leek leaf, iron chest, a potion, habs boxes), Fennel King (sliced fennel), Fennel &
+Pumpkin (pumpkin seeds, sliced fennel, lantern).
 
 Not used: `player/register-tournaments` (session; registers everything in one opaque call),
-the challenges (`garden/start-*-challenge`, limited and seeded), boss fights, the live arena.
+the challenges (`garden/start-*-challenge`, limited and seeded), boss squads with other
+farmers (websocket), the live arena.
 
 ## Reads
 
@@ -42,7 +52,15 @@ $ lw garden opponents --account main --leek MyLeek
 
 `Manager::daily_status` (one `farmer/get-from-token`, one `garden/get`, one
 `leek/get-private` per leek) and `Manager::garden_opponents` back both, and the web app's
-"Garden & tournaments" panels.
+"Garden & tournaments" panels. `lw daily` also lists the leeks flagged for re-optimisation
+and today's loot:
+
+```console
+             re-optimise MyLeek           level 120 → 121 (lw routine: loadout.optimize)
+             re-optimise MyLeek           new item weapon_magnum (lw routine: loadout.optimize)
+             loot today: weapon_magnum +1 · flower +6
+             of which fight drops: flower +6
+```
 
 ## Garden fights
 
@@ -81,6 +99,21 @@ still generates one fight at a time and refuses a start meanwhile. Either way:
   stops the rest of the plan. The plan ends `failed` if any fight failed; a routine reports
   "x of y fights started" and starts the missing ones at its next run of the day.
 
+**Stop on level-up** (`--through-level-ups` to turn it off; `stop_on_level_up = false` in a
+step): with `wait` pacing, each generated fight's report gives the levels of the account's
+leeks in it (the farmer is read when there is no report). When one went up:
+
+- its re-optimisation flag is raised in the store (`leek_needs_reopt`: account, leek, from,
+  to, time; a second level-up before the build is optimised again widens the open flag);
+- the plan **stops**: its remaining fights are not started, and the plan still ends
+  `executed` (the outcome's `stopped` says why: `MyLeek 120 → 121: fights stopped`);
+- in a routine, the rest of the run starts no more fights for that leek (its solo fights,
+  the farmer fights, the boss fights it would take part in); the next run of the day fights
+  again (the flag stays for `loadout.optimize`). Team fights are only stopped inside their
+  own plan (the compositions' leeks are not known before a fight).
+
+`fast` pacing and batches do not read the fights: no stop, no per-fight loot.
+
 A live run of two solo fights hit `HTTP 409 error_fight_target_not_in_garden` on the second:
 it was aimed at an opponent read while the first fight was still being generated, and the
 offer had changed by the time the start was accepted. The mock site of the tests reproduces
@@ -92,6 +125,114 @@ lw garden fight --account main --farmer --count 5 --pacing fast
 lw garden fight --account main --composition 123 --count 2
 lw garden buy-fights --account main          # the 50-fight pack for habs (a plan)
 lw loadout capital --account main --leek MyLeek --stat life
+```
+
+## Boss fights
+
+`garden.boss` (`Request::GardenBoss { account, boss, participants, count, min_win, pacing,
+stop_on_level_up }`, `lw garden boss`) starts `count` fights of the account's leeks against a
+boss, one `garden/start-boss-fight` call each (one garden fight each). Planning checks the
+leeks (1 to 8, the account's), the fights left, and **estimates the odds**: below `min_win`
+(per mille in the request; `--min-win 0.8` on the command line, the default) the plan is
+refused, and the estimate is in the plan's risks ("estimated 92.0 % to win each fight
+(history: 11 wins by sides at most as strong, 0 losses by sides at least as strong)").
+
+`lw garden bosses --account A` shows, for each boss, the best set of the account's leeks and
+its odds (reads only):
+
+```console
+$ lw garden bosses --account main
+main · 40 garden fights left (a boss fight costs one) · 12 recorded boss fights as evidence
+  nasu_samurai     L100   92 % with MyLeek (L301), Other (L250) (history: 11 wins by sides at most as strong, 0 losses by sides at least as strong)
+  fennel_king      L200   33 % with MyLeek (L301), Other (L250) (history: 0 wins by sides at most as strong, 1 loss by sides at least as strong)
+```
+
+### The odds: a heuristic, and a plug-in point
+
+A boss fight **cannot be simulated exactly**: the mobs' AIs and items are the server's
+(the engine replays recorded boss fights exactly, fixed maps included, but cannot play a new
+one; the old monorepo's rebuilt mob AIs agree with the real mobs on about a third of their
+choices). So:
+
+- a **`BossPredictor`** can be installed (`ManagerBuilder::boss_predictor`), e.g. a lab
+  simulation with mob AIs; its probability is used when it gives one;
+- otherwise the built-in **history estimate**: among the account's recorded boss fights
+  against that boss (the fight corpus of `[workspace] fights_dir`, fights the account's
+  farmer took part in, and the boss fights the manager ran), the **wins of sides at most as
+  strong** as the proposed one and the **losses of sides at least as strong** count
+  ("as strong": no more leeks, and, levels sorted from the highest, each level at most the
+  other's); P = (wins + 1) / (wins + losses + 2). Without evidence it is 50 %: it takes
+  three such wins without a loss to reach 80 %. Levels stand for strength (the account's
+  builds and AI are assumed), which is why other farmers' fights do not count.
+
+So the first boss fights of an account are started by hand (`lw garden boss … --min-win 0`,
+a plan to confirm, its risk says 50 %); from three wins on, a routine step can take over.
+The heuristic is not validated on real fights: the private corpus holds four real boss
+fights, none of the accounts' (the estimate abstains at 50 % on each), which is not enough
+to measure an accuracy.
+
+**Choice**: for each boss (all, or `bosses`), the participant set (non-empty subsets of the
+selected leeks, the 8 strongest at most) with the best odds, more leeks on ties (they all
+gain experience); then, among the bosses whose odds reach `min_win`, the best **expected
+value** = odds × the boss's level in hundreds (no loot table is published; the deeper bosses
+drop the rarer resources).
+
+```toml
+[[preapproved]]
+name = "bosses"
+action = "garden.boss"
+accounts = ["main"]
+max_fights = 5            # garden fights, boss fights included
+
+[[routine]]
+name = "daily"
+steps = [
+    # One boss fight per account and day (the best one it expects to win, at 85 % or more).
+    { action = "garden.boss", accounts = ["main"], min_win = 0.85 },
+]
+```
+
+`garden.boss` step options: `fights` (boss fights per account and day, default 1; `"all"`:
+every garden fight left), `keep`, `leeks` (the candidates), `bosses` (by id or name),
+`min_win` (a fraction or a percentage, default 0.8), `pacing`, `stop_on_level_up`. A step
+with no boss reaching `min_win` is "nothing to do" and says the estimates. Pre-approvals of
+`garden.fight` and `garden.boss` count each other's fights against `max_fights` (one counter
+on the site).
+
+## Loot and re-optimisation
+
+Fights bring items (resources, sometimes equipment or potions), which can make a new weapon,
+chip or component usable, or a craft possible. For every executed garden or boss fight plan
+the manager:
+
+1. reads the account's **possessions** before and after (`farmer/get-from-token`: free
+   copies of every list; each leek's `leek/get-private`: worn copies) and records the
+   difference (`account_loot`, source `plan:<id>`); with `wait` pacing, each fight's report
+   drops too (source `fight:<id>`);
+2. looks for **unlocks**: an equipment template the account did not have, or a craft
+   (game data `schemes`, the scheme item owned, ingredients recursively crafted up to three
+   levels, the scheme not consumed) that was not possible before and is now, of an item the
+   account does not have;
+3. **flags** the leeks of a high enough level for it (reason `new item X`, `craft of X now
+   possible`), like a level-up.
+
+The outcome (and `lw plan confirm`) prints the loot and the unlocks; a routine's report adds
+them up with the level-ups; `lw daily` and the web app show today's loot and the flags.
+
+`loadout.optimize` (a routine step: `accounts`, `leeks`) re-optimises the flagged leeks with
+the lab's per-leek planner, installed through the `LeekOptimizer` hook
+(`ManagerBuilder::optimizer`): it gets the leek (`leek/get-private`), the reasons and the
+inventory in lab-loadout's format, and returns a build (applied as a `loadout.apply` plan,
+which clears the flags once it runs) or none (the build stays: the flags are cleared). **The
+planner is not wired in yet**: the step reports "planner not available yet" (refused, not a
+failure) and keeps the flags.
+
+```toml
+steps = [
+    { action = "garden.fight", accounts = ["*"], behavior = "equalize", team = true },
+    { action = "leek.capital", accounts = ["*"], stat = "life" },
+    { action = "loadout.optimize", accounts = ["*"] },
+]
 ```
 
 ## Fight packs
@@ -151,7 +292,8 @@ what ran, starts only the garden fights still missing (`fights = 5` per leek mea
 day, not 5 more), and reuses a plan still pending instead of making another. `--force`
 ignores the record. Two runs of the same routine cannot overlap (a lock in the store). The
 summary lists every item (ran, failed, to confirm, would run, needs approval, nothing to do,
-done today, refused, errors), the garden fights started and the fights harvested; it is
+done today, refused, errors), the garden fights started and the fights harvested, then the
+level-ups, the loot and the unlocks of the plans that ran; it is
 stored (`lw routine runs`) and `lw routine run` exits with an error when something failed.
 
 ```toml
@@ -173,20 +315,25 @@ steps = [
 
 | Step option | Actions | Meaning |
 |---|---|---|
-| `action` | all | `garden.fight`, `garden.buy_fights`, `leek.capital`, `tournament.register`, `tournament.unregister`, `br.register`, `br.unregister`, `ai.pull`, `fights.harvest` |
+| `action` | all | `garden.fight`, `garden.boss`, `loadout.optimize`, `garden.buy_fights`, `leek.capital`, `tournament.register`, `tournament.unregister`, `br.register`, `br.unregister`, `ai.pull`, `fights.harvest` |
 | `name` | all | label in the summary |
 | `accounts` | all | account names; `"*"` or none: every account with a key |
-| `leeks` | garden (solo, behaviors), leek.capital, tournament, br | leek ids or names; `"*"` or none: every leek |
+| `leeks` | garden (solo, behaviors), garden.boss (candidates), loadout.optimize, leek.capital, tournament, br | leek ids or names; `"*"` or none: every leek |
 | `target` | garden | `solo` (default), `farmer`, `team` |
 | `behavior` | garden | instead of `target`: how the solo and farmer fights are shared out (see [Fight kinds](#fight-kinds)) |
 | `weights` | garden (`solo_balanced`, `balanced`, `equalize`) | relative shares by leek name or id and `farmer` (default 1 each) |
 | `todo` | garden (`todolist`) | fights per day by leek name or id and `farmer` |
-| `fights` | garden | with `target`: a number per leek (solo), per account (farmer) or per composition (team), or `"all"` remaining (shared evenly by the leeks for solo); with `behavior`: the account's total; default `"all"` |
-| `keep` | garden | fights each account keeps (solo and farmer) |
+| `fights` | garden, garden.boss | boss: fights per account and day (default 1); with `target`: a number per leek (solo), per account (farmer) or per composition (team), or `"all"` remaining (shared evenly by the leeks for solo); with `behavior`: the account's total; default `"all"` |
+| `keep` | garden, garden.boss | fights each account keeps (solo and farmer) |
+| `keep_for` | garden | garden fights left for the battle royale and boss fights, on top of `keep`: `{ br = 1, boss = 3 }` (both cost a garden fight) |
 | `team` | garden | also start the team fights of the account's compositions (with a `behavior` or a solo / farmer `target`) |
 | `team_keep` | garden | team fights each composition keeps (with `team = true` or `target = "team"`) |
+| `team_share` | garden | the part of each composition's team fights of the day to start: a count (`3`), a fraction (`0.5`) or a percentage (`"50%"`); default all (with `team = true` or `target = "team"` without `fights`) |
 | `policy` | garden | opponent policy (default `weakest`; `batch` rounds down to multiples of 5) |
-| `pacing` | garden | `wait` (default) or `fast` (not with `batch`) |
+| `pacing` | garden, garden.boss | `wait` (default) or `fast` (not with `batch`) |
+| `stop_on_level_up` | garden, garden.boss | with `wait`: stop a leek's fights when it levels up (default true) |
+| `bosses` | garden.boss | boss ids or names (default: every boss) |
+| `min_win` | garden.boss | lowest estimated probability of winning (default 0.8) |
 | `stat` | leek.capital | the characteristic the capital goes to (`life`, `strength`, …) |
 | `entrants` | tournament | `leeks`, `farmer`, `teams` (default all three; a composition shared by several accounts is registered once) |
 | `folder`, `rebase` | ai.pull | folder (default `[workspace] ai_folder`) |
@@ -214,7 +361,10 @@ shares out each account's solo and farmer fights (the site counts them together)
 | `equalize` | to the leeks below the highest selected level, in proportion to their gap (the lowest first); **level-locked leeks** (level 301, or experience blocked: `xp_blocked`) get no catch-up fights; once the leeks that can level are equal — or when every leek is locked — as `balanced` |
 | `todolist` | the counts of `todo` (per day, topped up like `fights = N`), leeks in id order then the farmer, within the fights left |
 
-Shares are split by largest remainders (10 fights at 2:1:1 give 5, 3, 2). With a behavior,
+Shares are split by largest remainders (10 fights at 2:1:1 give 5, 3, 2). `keep` and
+`keep_for` come off the budget first; `team_share` takes a part of each composition's team
+fights of the day (those left plus those the step started today, so a second run tops up to
+the same part), `team_keep` still kept. With a behavior,
 `fights = N` is the account's total for the day (`"all"`, the default, is every fight left).
 `team = true` adds the team fights of the account's compositions, `team_keep` kept per
 composition. Distributions are computed when the routine runs, from the site's levels and
@@ -237,6 +387,20 @@ steps = [
 ]
 ```
 
+A routine like the owner's — equalize, team fights at half, a fight kept for a boss, the
+boss fight it expects to win, then re-optimisation:
+
+```toml
+[[routine]]
+name = "daily"
+steps = [
+    { action = "garden.fight", accounts = ["*"], behavior = "equalize",
+      keep_for = { boss = 1 }, team = true, team_share = "50%" },
+    { action = "garden.boss", accounts = ["*"], min_win = 0.85 },
+    { action = "loadout.optimize", accounts = ["*"] },
+]
+```
+
 `lw routine run daily --dry-run` (and the web app's preview) shows each account's
 distribution before anything runs:
 
@@ -247,6 +411,13 @@ distribution before anything runs:
    …
 2. 2 garden.fight
    alt · equalize · 100 fights left: solo Elder (L98) 0 · solo Young (L40) 100 · farmer Alt 0 (levels Elder L98, Young L40: the lowest first, until level 98)
+```
+
+With the owner-like routine above (reserves and a team share):
+
+```console
+1. 1 garden.fight
+   main · equalize · 100 fights left, 1 reserved: solo Elder (L98) 0 · solo Young (L40) 99 · team MyTeam 5 (levels Elder L98, Young L40: the lowest first, until level 98; reserved: boss 1; team MyTeam: 50% of 10)
 ```
 
 ### Pre-approvals for routines

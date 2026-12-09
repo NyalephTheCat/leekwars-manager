@@ -90,6 +90,29 @@ CREATE TABLE harvest_state (
     seen     INTEGER NOT NULL
 );
 "#,
+    r#"
+CREATE TABLE leek_needs_reopt (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account    TEXT NOT NULL,
+    leek       INTEGER NOT NULL,
+    leek_name  TEXT NOT NULL,
+    reason     TEXT NOT NULL,
+    from_level INTEGER,
+    to_level   INTEGER,
+    at         INTEGER NOT NULL,
+    cleared_at INTEGER
+);
+CREATE INDEX leek_needs_reopt_open ON leek_needs_reopt(account, leek, cleared_at);
+CREATE TABLE account_loot (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    account  TEXT NOT NULL,
+    source   TEXT NOT NULL,
+    template INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    at       INTEGER NOT NULL
+);
+CREATE INDEX account_loot_at ON account_loot(account, at);
+"#,
 ];
 
 /// Lifecycle of a plan.
@@ -281,6 +304,45 @@ pub struct QueuedFight {
     pub queued_at: i64,
     /// Failed fetch attempts.
     pub attempts: u32,
+}
+
+/// A leek whose build should be optimised again: it levelled up, or the account got an
+/// item or a craft it could use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReoptFlag {
+    /// Sequence number (0 before insertion).
+    pub seq: i64,
+    /// Account.
+    pub account: String,
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub leek_name: String,
+    /// Why (`level 120 → 121`, `new item magnum`, `craft of X now possible`).
+    pub reason: String,
+    /// Level before (level-ups).
+    pub from_level: Option<u16>,
+    /// Level after (level-ups).
+    pub to_level: Option<u16>,
+    /// When it was raised (Unix seconds).
+    pub at: i64,
+    /// When it was cleared (the build re-optimised), if it was.
+    pub cleared_at: Option<i64>,
+}
+
+/// An item an account gained (or lost) over a run or a fight.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LootRow {
+    /// Account.
+    pub account: String,
+    /// What it came from (`fight:<id>`, `run:<routine>:<day>`).
+    pub source: String,
+    /// Item template.
+    pub template: i32,
+    /// Copies gained (negative: spent).
+    pub quantity: i64,
+    /// Time (Unix seconds).
+    pub at: i64,
 }
 
 /// The manager's SQLite database.
@@ -726,6 +788,122 @@ impl Store {
             .optional()?)
     }
 
+    /// Raises a re-optimisation flag. A leek with a flag still open for the same reason is
+    /// left as it is; a level-up widens the open level-up flag (`from` kept, `to` raised).
+    /// Returns whether something changed.
+    pub fn flag_reopt(&self, f: &ReoptFlag) -> Result<bool, StoreError> {
+        if f.from_level.is_some() || f.to_level.is_some() {
+            let n = self.conn.execute(
+                "UPDATE leek_needs_reopt SET to_level = MAX(COALESCE(to_level, 0), ?3),
+                     reason = 'level ' || from_level || ' → ' || MAX(COALESCE(to_level, 0), ?3)
+                 WHERE account = ?1 AND leek = ?2 AND cleared_at IS NULL
+                   AND from_level IS NOT NULL",
+                params![f.account, f.leek as i64, f.to_level],
+            )?;
+            if n > 0 {
+                return Ok(true);
+            }
+        } else {
+            let open: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT seq FROM leek_needs_reopt WHERE account = ?1 AND leek = ?2
+                     AND reason = ?3 AND cleared_at IS NULL",
+                    params![f.account, f.leek as i64, f.reason],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if open.is_some() {
+                return Ok(false);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO leek_needs_reopt
+                 (account, leek, leek_name, reason, from_level, to_level, at, cleared_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+            params![
+                f.account,
+                f.leek as i64,
+                f.leek_name,
+                f.reason,
+                f.from_level,
+                f.to_level,
+                f.at
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// The open re-optimisation flags (of one account, or all), oldest first.
+    pub fn reopt_flags(&self, account: Option<&str>) -> Result<Vec<ReoptFlag>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, account, leek, leek_name, reason, from_level, to_level, at, cleared_at
+             FROM leek_needs_reopt WHERE cleared_at IS NULL AND (?1 IS NULL OR account = ?1)
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok(ReoptFlag {
+                seq: r.get(0)?,
+                account: r.get(1)?,
+                leek: r.get::<_, i64>(2)? as u64,
+                leek_name: r.get(3)?,
+                reason: r.get(4)?,
+                from_level: r.get(5)?,
+                to_level: r.get(6)?,
+                at: r.get(7)?,
+                cleared_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Clears a leek's open re-optimisation flags (its build was optimised again).
+    pub fn clear_reopt(&self, account: &str, leek: u64, at: i64) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "UPDATE leek_needs_reopt SET cleared_at = ?3
+             WHERE account = ?1 AND leek = ?2 AND cleared_at IS NULL",
+            params![account, leek as i64, at],
+        )?)
+    }
+
+    /// Records loot (items gained or spent).
+    pub fn add_loot(&self, rows: &[LootRow]) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO account_loot (account, source, template, quantity, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for l in rows {
+                stmt.execute(params![l.account, l.source, l.template, l.quantity, l.at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loot recorded since a time (of one account, or all), oldest first.
+    pub fn loot_since(
+        &self,
+        account: Option<&str>,
+        since: i64,
+    ) -> Result<Vec<LootRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account, source, template, quantity, at FROM account_loot
+             WHERE at >= ?2 AND (?1 IS NULL OR account = ?1) ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![account, since], |r| {
+            Ok(LootRow {
+                account: r.get(0)?,
+                source: r.get(1)?,
+                template: r.get(2)?,
+                quantity: r.get(3)?,
+                at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Records an AI deployment.
     pub fn record_deploy(&self, d: &DeployRow) -> Result<(), StoreError> {
         self.conn.execute(
@@ -871,6 +1049,53 @@ mod tests {
         assert_eq!(s.routine_runs(Some("daily"), 5).unwrap().len(), 1);
         assert_eq!(s.routine_runs(None, 5).unwrap().len(), 1);
         assert!(s.routine_runs(Some("other"), 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reopt_flags_and_loot() {
+        let s = Store::in_memory().unwrap();
+        let level = |to: u16, at: i64| ReoptFlag {
+            seq: 0,
+            account: "a".into(),
+            leek: 7,
+            leek_name: "L".into(),
+            reason: format!("level 10 → {to}"),
+            from_level: Some(10),
+            to_level: Some(to),
+            at,
+            cleared_at: None,
+        };
+        assert!(s.flag_reopt(&level(11, 1)).unwrap());
+        // A second level-up widens the open flag.
+        assert!(s.flag_reopt(&level(12, 2)).unwrap());
+        let open = s.reopt_flags(Some("a")).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].to_level, Some(12));
+        assert_eq!(open[0].reason, "level 10 → 12");
+        let item = ReoptFlag {
+            reason: "new item magnum".into(),
+            from_level: None,
+            to_level: None,
+            ..level(0, 3)
+        };
+        assert!(s.flag_reopt(&item).unwrap());
+        assert!(!s.flag_reopt(&item).unwrap());
+        assert_eq!(s.reopt_flags(None).unwrap().len(), 2);
+        assert!(s.reopt_flags(Some("b")).unwrap().is_empty());
+        assert_eq!(s.clear_reopt("a", 7, 9).unwrap(), 2);
+        assert!(s.reopt_flags(None).unwrap().is_empty());
+        assert!(s.flag_reopt(&level(13, 10)).unwrap());
+        assert_eq!(s.reopt_flags(None).unwrap()[0].to_level, Some(13));
+        s.add_loot(&[LootRow {
+            account: "a".into(),
+            source: "fight:5".into(),
+            template: 100,
+            quantity: 2,
+            at: 50,
+        }])
+        .unwrap();
+        assert_eq!(s.loot_since(Some("a"), 40).unwrap().len(), 1);
+        assert!(s.loot_since(Some("a"), 60).unwrap().is_empty());
     }
 
     #[test]

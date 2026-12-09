@@ -153,6 +153,30 @@ pub enum Request {
         /// Whether each fight is generated before the next starts.
         #[serde(default)]
         pacing: Pacing,
+        /// With `wait` pacing: stop when one of the account's leeks in a fight levels up.
+        #[serde(default = "yes")]
+        stop_on_level_up: bool,
+    },
+    /// Start boss fights with some of the account's leeks (one garden fight each).
+    #[serde(rename = "garden.boss")]
+    GardenBoss {
+        /// Account.
+        account: String,
+        /// Boss id.
+        boss: u64,
+        /// The leeks (ids, the account's).
+        participants: Vec<u64>,
+        /// Fights.
+        count: u32,
+        /// Lowest estimated probability of winning, in per mille (refused below).
+        #[serde(default = "default_min_win")]
+        min_win: u32,
+        /// Whether each fight is generated before the next starts.
+        #[serde(default)]
+        pacing: Pacing,
+        /// With `wait` pacing: stop when a participant levels up.
+        #[serde(default = "yes")]
+        stop_on_level_up: bool,
     },
     /// Buy the 50-fight pack with habs and turn it into garden fights.
     #[serde(rename = "garden.buy_fights")]
@@ -204,6 +228,14 @@ pub enum Request {
     },
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn default_min_win() -> u32 {
+    800
+}
+
 impl Request {
     /// Action type (`ai.pull`, `loadout.apply`, …): what pre-approvals name.
     pub fn action(&self) -> &'static str {
@@ -218,6 +250,7 @@ impl Request {
             Request::GitCheckout { .. } => "git.checkout",
             Request::FightReproduce { .. } => "fight.reproduce",
             Request::GardenFight { .. } => "garden.fight",
+            Request::GardenBoss { .. } => "garden.boss",
             Request::GardenBuyFights { .. } => "garden.buy_fights",
             Request::LeekCapital { .. } => "leek.capital",
             Request::TournamentRegister { .. } => "tournament.register",
@@ -240,6 +273,7 @@ impl Request {
             | Request::GitCheckout { account, .. }
             | Request::FightReproduce { account, .. }
             | Request::GardenFight { account, .. }
+            | Request::GardenBoss { account, .. }
             | Request::GardenBuyFights { account }
             | Request::LeekCapital { account, .. }
             | Request::TournamentRegister { account, .. }
@@ -271,6 +305,7 @@ impl Request {
             Request::BrRegister { leeks, .. } | Request::BrUnregister { leeks, .. } => {
                 leeks.clone()
             }
+            Request::GardenBoss { participants, .. } => participants.clone(),
             _ => Vec::new(),
         }
     }
@@ -590,6 +625,17 @@ pub struct Outcome {
     pub results: Vec<CallResult>,
     /// Pre-approval it ran under, if not confirmed by hand.
     pub preapproval: Option<String>,
+    /// Why the plan stopped before its last call without a failure (garden fights: a leek
+    /// levelled up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// Fight plans: what the account's possessions gained or lost while it ran (the fights'
+    /// drops).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot: Vec<crate::features::loot::LootLine>,
+    /// Fight plans: what that made usable, per leek (flagged for re-optimisation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocks: Vec<crate::features::loot::Unlock>,
 }
 
 /// What a computation of a request produced (before it becomes a [`Plan`]).
@@ -623,6 +669,15 @@ pub(crate) fn title(request: &Request, draft: &Draft) -> String {
             "Start {count} {} garden fight{}",
             target.kind(),
             if *count == 1 { "" } else { "s" }
+        ),
+        Request::GardenBoss { count, .. } => format!(
+            "Start {count} boss fight{} against {}",
+            if *count == 1 { "" } else { "s" },
+            draft
+                .inputs
+                .pointer("/boss/name")
+                .and_then(Value::as_str)
+                .unwrap_or("the boss")
         ),
         Request::TournamentRegister { .. }
         | Request::TournamentUnregister { .. }
@@ -727,6 +782,39 @@ pub(crate) fn risks(request: &Request, draft: &Draft) -> Vec<Risk> {
                 ),
             },
         ));
+    }
+    if let Request::GardenBoss { min_win, .. } = request
+        && let Some(p) = draft
+            .inputs
+            .pointer("/estimate/probability")
+            .and_then(Value::as_f64)
+    {
+        let method = draft
+            .inputs
+            .pointer("/estimate/method")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let evidence = draft
+            .inputs
+            .pointer("/estimate/evidence")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        out.push(Risk {
+            probability: Some(p),
+            ..Risk::new(
+                if p < 0.5 {
+                    RiskLevel::Caution
+                } else {
+                    RiskLevel::Info
+                },
+                "win",
+                format!(
+                    "estimated {} to win each fight ({method}: {evidence}; at least {:.0} % asked); a loss still costs the garden fight",
+                    odds(p),
+                    f64::from(*min_win) / 10.0
+                ),
+            )
+        });
     }
     if let Request::ForgeAlter { .. } = request {
         let preview = draft.inputs.get("preview");

@@ -5,8 +5,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use manager_protocol::{
-    ApiError, DailyStatus, Entrant, FightTarget, Opponent, OpponentPolicy, Pacing, Request,
-    RoutineInfo, RoutineReport, RunOptions, routes,
+    ApiError, DailyStatus, Entrant, FightTarget, LootLine, Opponent, OpponentPolicy, Pacing,
+    Request, RoutineInfo, RoutineReport, RunOptions, routes,
 };
 
 use crate::api::Api;
@@ -199,8 +199,37 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
         .collect();
     let all_account = account.clone();
     let farmer_account = account.clone();
+    let reopt = d.reopt.clone();
+    let loot_today = d.loot_today.clone();
+    let drops_today = d.drops_today.clone();
     view! {
         <p class="muted">{counters(&d)}</p>
+        {(!reopt.is_empty())
+            .then(|| {
+                view! {
+                    <p>"To re-optimise (a "<code>"loadout.optimize"</code>" step does it):"</p>
+                    <ul>
+                        {reopt
+                            .into_iter()
+                            .map(|f| view! { <li>{format!("{}: {}", f.leek_name, f.reason)}</li> })
+                            .collect_view()}
+                    </ul>
+                }
+            })}
+        {(!loot_today.is_empty())
+            .then(|| {
+                view! {
+                    <p class="muted">{format!("Loot today: {}", LootLine::text(&loot_today))}</p>
+                }
+            })}
+        {(!drops_today.is_empty())
+            .then(|| {
+                view! {
+                    <p class="muted">
+                        {format!("Of which fight drops: {}", LootLine::text(&drops_today))}
+                    </p>
+                }
+            })}
         <div class="actions">
             <CountInput count />
             <PolicyPicker policy />
@@ -214,6 +243,7 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
                         count: count.get_untracked(),
                         policy: policy.get_untracked(),
                         pacing: pacing.get_untracked(),
+                        stop_on_level_up: true,
                     })
                 }
             >
@@ -302,6 +332,7 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
                                                 count: count.get_untracked().min(fights).max(1),
                                                 policy: policy.get_untracked(),
                                                 pacing: pacing.get_untracked(),
+                        stop_on_level_up: true,
                                             })
                                         }
                                     >
@@ -487,6 +518,7 @@ pub fn LeekDailyCard(
                             count: count.get_untracked(),
                             policy: policy.get_untracked(),
                             pacing: pacing.get_untracked(),
+                        stop_on_level_up: true,
                         })
                     }
                 >

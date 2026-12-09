@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use manager_core::routine::{Distribution, ItemState, RoutineReport, RunOptions, timer_units};
-use manager_core::{DailyStatus, Entrant, FightTarget, Manager, OpponentPolicy, Pacing, Request};
+use manager_core::{
+    BossOptions, DailyStatus, Entrant, FightTarget, Manager, OpponentPolicy, Pacing, Request,
+};
 
 use crate::{Accounts, Out, print_submitted, targets};
 
@@ -50,6 +52,47 @@ pub(crate) enum GardenCmd {
         /// Pacing: wait (each fight is generated before the next starts) or fast.
         #[arg(long, default_value = "wait")]
         pacing: String,
+        /// Keep fighting when a leek levels up (by default, with `wait` pacing, its fights
+        /// stop and it is flagged for re-optimisation).
+        #[arg(long)]
+        through_level_ups: bool,
+    },
+    /// What the account could do against the bosses: the best leeks per boss and the
+    /// estimated odds (reads only).
+    Bosses {
+        /// Account.
+        #[arg(long)]
+        account: String,
+        /// Leeks to consider (id or name; default: all).
+        #[arg(long = "leek")]
+        leeks: Vec<String>,
+        /// Bosses to consider (id or name; default: all).
+        #[arg(long = "boss")]
+        bosses: Vec<String>,
+    },
+    /// Plan boss fights (one garden fight each), refused below the odds asked.
+    Boss {
+        /// Account.
+        #[arg(long)]
+        account: String,
+        /// Boss id or name (`nasu_samurai`, …).
+        #[arg(long)]
+        boss: String,
+        /// Participants (id or name; at most 8).
+        #[arg(long = "leek", required = true)]
+        leeks: Vec<String>,
+        /// Fights.
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// Lowest estimated probability of winning (0 to 1).
+        #[arg(long, default_value_t = 0.8)]
+        min_win: f64,
+        /// Pacing: wait or fast.
+        #[arg(long, default_value = "wait")]
+        pacing: String,
+        /// Keep fighting when a participant levels up.
+        #[arg(long)]
+        through_level_ups: bool,
     },
     /// Plan buying the 50-fight pack with habs (an `account` key) and using it.
     BuyFights {
@@ -213,6 +256,29 @@ fn print_status(s: &DailyStatus) {
             yes_no(Some(c.tournament))
         );
     }
+    for f in &s.reopt {
+        println!(
+            "             re-optimise {:<16} {} (lw routine: loadout.optimize)",
+            f.leek_name, f.reason
+        );
+    }
+    if !s.loot_today.is_empty() {
+        println!("             loot today: {}", loot_text(&s.loot_today));
+    }
+    if !s.drops_today.is_empty() {
+        println!(
+            "             of which fight drops: {}",
+            loot_text(&s.drops_today)
+        );
+    }
+}
+
+fn loot_text(lines: &[manager_core::LootLine]) -> String {
+    lines
+        .iter()
+        .map(|l| format!("{} {:+}", l.name, l.quantity))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn mark(state: ItemState) -> &'static str {
@@ -258,12 +324,17 @@ fn print_report(r: &RoutineReport) {
         }
         for d in &s.distributions {
             println!(
-                "   {} · {} · {} fights left{}: {}{}",
+                "   {} · {} · {} fights left{}{}: {}{}",
                 d.account,
                 d.behavior,
                 d.fights_left,
                 if d.keep > 0 {
                     format!(", {} kept", d.keep)
+                } else {
+                    String::new()
+                },
+                if d.reserved > 0 {
+                    format!(", {} reserved", d.reserved)
                 } else {
                     String::new()
                 },
@@ -291,6 +362,25 @@ fn print_report(r: &RoutineReport) {
             println!("{line}");
         }
     }
+    for u in &r.level_ups {
+        println!(
+            "level-up: {} · {} {} → {} (flagged for re-optimisation)",
+            u.account, u.name, u.from, u.to
+        );
+    }
+    let mut accounts: Vec<&str> = r.loot.iter().map(|l| l.account.as_str()).collect();
+    accounts.dedup();
+    for a in accounts {
+        let lines: Vec<manager_core::LootLine> =
+            r.loot.iter().filter(|l| l.account == a).cloned().collect();
+        println!("loot: {a} · {}", loot_text(&lines));
+    }
+    for u in &r.unlocks {
+        println!(
+            "unlocked: {} · {}: {} (flagged for re-optimisation)",
+            u.account, u.leek_name, u.reason
+        );
+    }
     let t = r.totals;
     println!(
         "summary: {} ran, {} failed, {} to confirm, {} would run, {} need approval, {} nothing to do, {} done today, {} refused, {} errors · {} garden fights · {} fights harvested",
@@ -308,6 +398,31 @@ fn print_report(r: &RoutineReport) {
     );
     if t.pending > 0 {
         println!("pending plans expire in 15 minutes: lw plan list, then lw plan confirm <id>");
+    }
+}
+
+fn print_boss_options(o: &BossOptions) {
+    println!(
+        "{} · {} garden fights left (a boss fight costs one) · {} recorded boss fight{} as evidence",
+        o.account,
+        o.fights_left,
+        o.records,
+        if o.records == 1 { "" } else { "s" }
+    );
+    for c in &o.choices {
+        println!(
+            "  {:<16} L{:<3} {:>3.0} % with {} ({}: {})",
+            c.boss.name,
+            c.boss.level,
+            c.estimate.probability * 100.0,
+            c.participants
+                .iter()
+                .map(|l| format!("{} (L{})", l.name, l.level))
+                .collect::<Vec<_>>()
+                .join(", "),
+            c.estimate.method,
+            c.estimate.evidence
+        );
     }
 }
 
@@ -355,6 +470,7 @@ pub(crate) async fn run(m: &Manager, out: &Out, cmd: DailyCmd, home: Option<&Pat
             count,
             policy,
             pacing,
+            through_level_ups,
         }) => {
             let policy: OpponentPolicy = policy.parse().map_err(anyhow::Error::msg)?;
             let pacing: Pacing = pacing.parse().map_err(anyhow::Error::msg)?;
@@ -366,6 +482,51 @@ pub(crate) async fn run(m: &Manager, out: &Out, cmd: DailyCmd, home: Option<&Pat
                     count,
                     policy,
                     pacing,
+                    stop_on_level_up: !through_level_ups,
+                })
+                .await?;
+            print_submitted(out, &s)?;
+        }
+        DailyCmd::Garden(GardenCmd::Bosses {
+            account,
+            leeks,
+            bosses,
+        }) => {
+            let o = m.boss_options(&account, &leeks, &bosses).await?;
+            out.print(&o, print_boss_options)?;
+        }
+        DailyCmd::Garden(GardenCmd::Boss {
+            account,
+            boss,
+            leeks,
+            count,
+            min_win,
+            pacing,
+            through_level_ups,
+        }) => {
+            if !(0.0..=1.0).contains(&min_win) {
+                bail!("--min-win is a probability, between 0 and 1");
+            }
+            let pacing: Pacing = pacing.parse().map_err(anyhow::Error::msg)?;
+            let b = m
+                .bosses()
+                .await?
+                .into_iter()
+                .find(|b| b.named(&boss))
+                .with_context(|| format!("no boss `{boss}`"))?;
+            let mut participants = Vec::new();
+            for leek in &leeks {
+                participants.push(leek_id(m, &account, leek).await?);
+            }
+            let s = m
+                .submit(Request::GardenBoss {
+                    account,
+                    boss: b.id,
+                    participants,
+                    count,
+                    min_win: (min_win * 1000.0).round() as u32,
+                    pacing,
+                    stop_on_level_up: !through_level_ups,
                 })
                 .await?;
             print_submitted(out, &s)?;

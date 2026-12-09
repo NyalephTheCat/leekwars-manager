@@ -92,6 +92,8 @@ pub const ENDPOINT_SCOPES: &[(&str, Scope)] = &[
     ("garden/start-solo-fight-batch", Scope::Player),
     ("garden/start-farmer-fight-batch", Scope::Player),
     ("garden/start-team-fight-batch", Scope::Player),
+    ("garden/start-boss-fight", Scope::Player),
+    ("garden/start-boss-fight-batch", Scope::Player),
     ("leek/register-tournament", Scope::Player),
     ("leek/unregister-tournament", Scope::Player),
     ("farmer/register-tournament", Scope::Player),

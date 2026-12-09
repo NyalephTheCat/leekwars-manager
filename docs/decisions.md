@@ -281,3 +281,69 @@ it spends what level-ups brought; leeks without capital are "nothing to do". A b
 allocation stays `loadout.apply`'s job. Rejected: spending inside the fight plan (a different
 action to pre-approve), splitting by ratios across characteristics (one stat per step keeps
 the plan readable; several steps with `leeks` cover several leeks).
+
+## M-027 — Reserves are garden fights; team fights by share · 2026-12-09
+
+The garden battle royale and boss fights both take one garden fight (the counter solo and
+farmer fights share: the official client decrements `garden.fights` when either starts; a
+boss fight costs one per farmer whatever the number of leeks), so a garden step's
+`keep_for = { br = N, boss = M }` keeps N + M of those fights on top of `keep`, and the
+distribution shows them as `reserved`. `team_share` (a count, a fraction or a percentage,
+parsed into `Portion`) takes that part of each composition's team fights of the day (left
+plus started today by the step, so a second run tops up to the same part). Both are checked
+with the routine (a share without team fights, a share with a per-composition `fights`).
+Rejected: reserving leeks (nothing is consumed per leek), a share of the farmer's
+`max_team_fights` (team fights are counted per composition).
+
+## M-028 — Boss fights: started only above estimated odds; a heuristic behind a plug-in · 2026-12-09
+
+`garden.boss` (`Request::GardenBoss`) plans one `garden/start-boss-fight` per fight with the
+account's leeks (`participants` as a JSON array, at most 8); the start may not name its fight,
+which is then found in the farmer's `fight_history`. Planning refuses odds below `min_win`
+(default 0.8) and puts them in the plan's risks. The odds come from an installed
+`BossPredictor`, else from the built-in estimate over the account's own recorded boss fights
+(corpus and the manager's plans): wins of sides at most as strong (fewer leeks, levels
+pairwise lower) and losses of sides at least as strong, with Laplace's rule (no evidence:
+1/2). The routine step picks, per boss, the participant set with the best odds (more leeks on
+ties), then the boss with the best odds × level/100 among those reaching `min_win`.
+Rejected for now: simulating the fight (the mobs' AIs and items are server-side; our engine
+replays recorded boss fights but the scenario layer cannot build one, and the old rebuilt mob
+AIs agree with the real ones on about a third of their choices — a lab simulation can plug in
+as a `BossPredictor`), other farmers' fights or the public boss rankings as evidence (other
+builds and AIs, and the rankings only list wins), a fixed level gate (a level-98 leek has
+beaten the level-100 boss alone). Validation: the private corpus holds four real boss fights,
+none of the accounts', so no accuracy could be measured; the first boss fights of an account
+are therefore started by hand (`--min-win 0`) until it has evidence.
+
+## M-029 — A level-up stops the leek's fights and flags it for re-optimisation · 2026-12-09
+
+With `wait` pacing the executor reads each generated fight's report (`report.leeks*`: level,
+`resources`), or the farmer when there is none. A leek of the account whose level went up
+gets a re-optimisation flag in the store (`leek_needs_reopt`: account, leek, name, reason,
+from, to, time, cleared; an open level-up flag is widened rather than duplicated) and, with
+`stop_on_level_up` (default true), the plan stops: the outcome's `stopped` says why and the
+plan still ends `executed`. A routine keeps the run's level-ups and starts no more solo,
+farmer or boss fights for those leeks in the run (team fights stop within their plan only);
+the next run fights again. `loadout.optimize` re-optimises flagged leeks through the
+`LeekOptimizer` hook (the lab's per-leek planner; its API is being written): a proposed build
+becomes a `loadout.apply` plan, which clears the leek's flags when it runs; without a hook the
+step is refused with "planner not available yet" and the flags stay. `lw daily` and the web
+app list the open flags. Rejected: re-optimising inside the fight plan (a build change is its
+own plan to confirm), blocking every later fight of a flagged leek until it is re-optimised
+(with no planner yet, it would stop the leveling for good).
+
+## M-030 — Loot is the possessions' change over each fight plan; unlocks flag leeks · 2026-12-09
+
+Every executed garden or boss fight plan reads the account's possessions before and after
+(free copies of every inventory list plus the copies worn, from `leek/get-private`) and
+records the difference (`account_loot`: account, source `plan:<id>`, template, quantity,
+time); with `wait` pacing each fight's report drops are recorded too (`fight:<id>`). An
+equipment template the account did not own, or a craft that became possible (game data
+`schemes`, scheme owned and not consumed, ingredients crafted recursively up to three levels)
+of an item it does not own, raises a re-optimisation flag for each leek of a high enough
+level (reasons `new item X`, `craft of X now possible`). The outcome, the routine report, `lw
+daily` and the web app show the loot and unlocks. Plan-level rather than run-level snapshots,
+so that plans confirmed by hand (the owner confirms every plan) are covered. Rejected: the
+lab's availability model (`Budget::acquire`; it is behind the `lab` feature and also prices
+purchases) for this yes/no check, a run-level diff (it misses plans confirmed after the run,
+and counts purchases of other steps as loot).

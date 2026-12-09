@@ -150,6 +150,7 @@ async fn daily_status_opponents_and_fight_plans() {
         count: 2,
         policy: proto::OpponentPolicy::Weakest,
         pacing: proto::Pacing::Fast,
+        stop_on_level_up: false,
     };
     let s: proto::Submitted = a
         .ok(a.post(

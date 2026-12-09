@@ -78,6 +78,7 @@ fn solo(count: u32, policy: OpponentPolicy) -> Request {
         count,
         policy,
         pacing: Pacing::Wait,
+        stop_on_level_up: true,
     }
 }
 
@@ -152,6 +153,7 @@ async fn garden_fight_refusals() {
                 count: 1,
                 policy: OpponentPolicy::Weakest,
                 pacing: Pacing::Wait,
+                stop_on_level_up: true,
             })
             .await,
     );
@@ -163,6 +165,7 @@ async fn garden_fight_refusals() {
                 count: 1,
                 policy: OpponentPolicy::Weakest,
                 pacing: Pacing::Wait,
+                stop_on_level_up: true,
             })
             .await,
     );
@@ -174,6 +177,7 @@ async fn garden_fight_refusals() {
             count: 1,
             policy: OpponentPolicy::Weakest,
             pacing: Pacing::Wait,
+            stop_on_level_up: true,
         })
         .await
         .unwrap_err();
@@ -189,6 +193,7 @@ async fn garden_fight_refusals() {
             count: 3,
             policy: OpponentPolicy::Suggested,
             pacing: Pacing::Fast,
+            stop_on_level_up: true,
         })
         .await
         .unwrap();
@@ -803,6 +808,7 @@ fn paced(count: u32, pacing: Pacing) -> Request {
         count,
         policy: OpponentPolicy::Weakest,
         pacing,
+        stop_on_level_up: true,
     }
 }
 

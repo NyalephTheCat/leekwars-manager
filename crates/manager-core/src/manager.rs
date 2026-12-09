@@ -15,7 +15,9 @@ use tokio::sync::OnceCell;
 use crate::accounts::{self, Account, AccountInfo};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
+use crate::features::boss::BossPredictor;
 use crate::features::garden::{Opponent, OpponentPredictor, Pacing, target_error};
+use crate::features::reopt::LeekOptimizer;
 use crate::plan::{
     self, CallResult, Draft, Outcome, PLAN_TTL_SECONDS, ParamValue, Plan, Request, redact,
 };
@@ -38,6 +40,9 @@ const BUSY_RETRIES: u32 = 15;
 /// the one chosen (`target_not_in_garden`: the offer changed since it was read).
 const TARGET_RETRIES: u32 = 3;
 
+/// How many times the farmer's history is read to find a boss fight the start did not name.
+const FIGHT_LOOKUPS: u32 = 10;
+
 /// The first wait between two reads of a started fight's status (the official client's).
 const FIGHT_POLL: Duration = Duration::from_secs(1);
 
@@ -55,11 +60,26 @@ pub struct ManagerBuilder {
     tokens: BTreeMap<String, Token>,
     environment: bool,
     predictor: Option<Arc<dyn OpponentPredictor>>,
+    boss_predictor: Option<Arc<dyn BossPredictor>>,
+    optimizer: Option<Arc<dyn LeekOptimizer>>,
     busy_retry: Duration,
     fight_poll: Duration,
 }
 
 impl ManagerBuilder {
+    /// Installs a boss fight predictor (instead of the built-in estimate from the account's
+    /// recorded boss fights).
+    pub fn boss_predictor(mut self, predictor: Arc<dyn BossPredictor>) -> Self {
+        self.boss_predictor = Some(predictor);
+        self
+    }
+
+    /// Installs the per-leek build planner `loadout.optimize` calls.
+    pub fn optimizer(mut self, optimizer: Arc<dyn LeekOptimizer>) -> Self {
+        self.optimizer = Some(optimizer);
+        self
+    }
+
     /// Installs a fight predictor for the `predictor` opponent policy of garden fights.
     pub fn predictor(mut self, predictor: Arc<dyn OpponentPredictor>) -> Self {
         self.predictor = Some(predictor);
@@ -159,6 +179,9 @@ impl ManagerBuilder {
             #[cfg(feature = "lab")]
             items: OnceCell::new(),
             predictor: self.predictor,
+            boss_predictor: self.boss_predictor,
+            optimizer: self.optimizer,
+            boss_corpus: std::sync::OnceLock::new(),
             busy_retry: self.busy_retry,
             fight_poll: self.fight_poll,
         })
@@ -190,11 +213,19 @@ pub struct Manager {
     #[cfg(feature = "lab")]
     items: OnceCell<Arc<lab_loadout::Items>>,
     predictor: Option<Arc<dyn OpponentPredictor>>,
+    boss_predictor: Option<Arc<dyn BossPredictor>>,
+    optimizer: Option<Arc<dyn LeekOptimizer>>,
+    boss_corpus: std::sync::OnceLock<Vec<Value>>,
     busy_retry: Duration,
     fight_poll: Duration,
 }
 
 impl Manager {
+    /// The corpus's boss fights, read once (see `features::boss`).
+    pub(crate) fn boss_corpus(&self) -> &std::sync::OnceLock<Vec<Value>> {
+        &self.boss_corpus
+    }
+
     /// A builder over these paths.
     pub fn builder(paths: Paths) -> ManagerBuilder {
         ManagerBuilder {
@@ -206,6 +237,8 @@ impl Manager {
             tokens: BTreeMap::new(),
             environment: true,
             predictor: None,
+            boss_predictor: None,
+            optimizer: None,
             busy_retry: BUSY_RETRY,
             fight_poll: FIGHT_POLL,
         }
@@ -216,7 +249,17 @@ impl Manager {
         self.fight_poll
     }
 
-    /// The installed fight predictor, if any.
+    /// The installed boss fight predictor, if any.
+    pub(crate) fn boss_predictor(&self) -> Option<Arc<dyn BossPredictor>> {
+        self.boss_predictor.clone()
+    }
+
+    /// The installed per-leek build planner.
+    pub(crate) fn optimizer(&self) -> Option<Arc<dyn LeekOptimizer>> {
+        self.optimizer.clone()
+    }
+
+    /// The installed fight predictor.
     pub(crate) fn predictor(&self) -> Option<Arc<dyn OpponentPredictor>> {
         self.predictor.clone()
     }
@@ -670,8 +713,25 @@ impl Manager {
                 state,
             });
         }
-        let results = self.execute(&plan).await;
-        let state = if results.iter().all(|r| r.ok) && results.len() == plan.calls.len() {
+        // Fight plans: the possessions before and after are the loot.
+        let fights = matches!(
+            plan.request,
+            Request::GardenFight { .. } | Request::GardenBoss { .. }
+        );
+        let account = plan.accounts.first().cloned().unwrap_or_default();
+        let before = if fights {
+            self.possessions(&account).await.ok()
+        } else {
+            None
+        };
+        let (results, stopped) = self.execute(&plan).await;
+        let (loot, unlocks) = match before {
+            Some(b) => self.plan_loot(&plan.id, &account, &b).await,
+            None => (Vec::new(), Vec::new()),
+        };
+        let state = if results.iter().all(|r| r.ok)
+            && (results.len() == plan.calls.len() || stopped.is_some())
+        {
             PlanState::Executed
         } else {
             PlanState::Failed
@@ -681,6 +741,9 @@ impl Manager {
             state,
             results,
             preapproval,
+            stopped,
+            loot,
+            unlocks,
         };
         let value = serde_json::to_value(&outcome).map_err(manager_store::StoreError::from)?;
         self.store().finish_plan(id, state, &value, self.now())?;
@@ -697,13 +760,41 @@ impl Manager {
 
     /// Sends a plan's calls in order. A failure stops the rest, except in a plan of garden
     /// fights, where a fight refused for its opponent (or while the site was still busy) is
-    /// reported and the next fight still runs.
-    async fn execute(&self, plan: &Plan) -> Vec<CallResult> {
-        let pacing = match &plan.request {
-            Request::GardenFight { pacing, .. } => Some(*pacing),
-            _ => None,
+    /// reported and the next fight still runs. Garden and boss fights with `wait` pacing are
+    /// followed: each fight's report gives the account's leeks' levels and drops (recorded
+    /// as loot); a level-up raises the leek's re-optimisation flag and, with
+    /// `stop_on_level_up`, stops the plan (the second value says why).
+    async fn execute(&self, plan: &Plan) -> (Vec<CallResult>, Option<String>) {
+        let (pacing, stop_on_level_up) = match &plan.request {
+            Request::GardenFight {
+                pacing,
+                stop_on_level_up,
+                ..
+            }
+            | Request::GardenBoss {
+                pacing,
+                stop_on_level_up,
+                ..
+            } => (Some(*pacing), *stop_on_level_up),
+            _ => (None, false),
         };
+        let boss = matches!(plan.request, Request::GardenBoss { .. });
+        let account = plan.accounts.first().cloned().unwrap_or_default();
+        // The account's leeks and their levels, and the fights already in its history.
+        let mut watch = None;
+        if pacing == Some(Pacing::Wait)
+            && let Ok(client) = self.reader(&account).await
+            && let Ok(farmer) = client.farmer().await
+        {
+            let leeks: BTreeMap<u64, (String, u16)> = farmer
+                .leeks
+                .values()
+                .map(|l| (l.id, (l.name.clone(), l.level)))
+                .collect();
+            watch = Some((leeks, crate::features::boss::history_ids(&farmer)));
+        }
         let mut results: Vec<CallResult> = Vec::new();
+        let mut stopped = None;
         for (i, call) in plan.calls.iter().enumerate() {
             let fight = call
                 .params
@@ -719,17 +810,18 @@ impl Manager {
                             serde_json::to_value(opponent).unwrap_or(Value::Null),
                         );
                     }
+                    if !response.is_object() {
+                        response = json!({"answer": response});
+                    }
                     // Wait until the fight is generated: its result is known, the leeks'
                     // levels are up to date, and the garden offers its next opponents.
-                    if pacing == Some(Pacing::Wait)
-                        && let Some(id) = response.get("fight").and_then(Value::as_u64)
-                        && let Some((status, winner)) = self.wait_for_fight(&call.account, id).await
-                        && let Value::Object(map) = &mut response
-                    {
-                        map.insert(
-                            "generated".to_owned(),
-                            json!({"status": status, "winner": winner}),
-                        );
+                    if let Some((leeks, history)) = &mut watch {
+                        let level_ups = self
+                            .follow_fight(&account, boss, &mut response, leeks, history)
+                            .await;
+                        if !level_ups.is_empty() && stop_on_level_up && i + 1 < plan.calls.len() {
+                            stopped = Some(format!("{}: fights stopped", level_ups.join(", ")));
+                        }
                     }
                     results.push(CallResult {
                         call: i,
@@ -737,6 +829,9 @@ impl Manager {
                         response,
                         error: None,
                     });
+                    if stopped.is_some() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     let message = e.to_string();
@@ -755,7 +850,109 @@ impl Manager {
                 }
             }
         }
-        results
+        (results, stopped)
+    }
+
+    /// Follows a started fight (`wait` pacing): finds its id (a boss fight start may not name
+    /// it: the farmer's history does), waits until it is generated, then reads the account's
+    /// leeks' levels and drops from its report (or the farmer, when there is no report).
+    /// Adds `generated`, `level_ups` and `loot` to the answer, records the loot and raises
+    /// the re-optimisation flags. Returns the level-ups in words (`Sprout 50 → 51`).
+    async fn follow_fight(
+        &self,
+        account: &str,
+        boss: bool,
+        response: &mut Value,
+        leeks: &mut BTreeMap<u64, (String, u16)>,
+        history: &mut BTreeMap<u64, i32>,
+    ) -> Vec<String> {
+        let mut id = response.get("fight").and_then(Value::as_u64);
+        if id.is_none()
+            && boss
+            && let Ok(client) = self.reader(account).await
+        {
+            // The start answered no id: the newest boss fight of the history not seen before.
+            for _ in 0..FIGHT_LOOKUPS {
+                if let Ok(farmer) = client.farmer().await {
+                    let now = crate::features::boss::history_ids(&farmer);
+                    id = now
+                        .iter()
+                        .filter(|(f, kind)| !history.contains_key(f) && **kind == 4)
+                        .map(|(f, _)| *f)
+                        .max();
+                    if id.is_some() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(self.fight_poll).await;
+            }
+            if let (Some(f), Value::Object(map)) = (id, &mut *response) {
+                map.insert("fight".to_owned(), json!(f));
+            }
+        }
+        let ours: Vec<u64> = leeks.keys().copied().collect();
+        let mut levels = BTreeMap::new();
+        if let Some(f) = id {
+            history.insert(f, if boss { 4 } else { 0 });
+            if let Some(body) = self.wait_for_fight(account, f).await {
+                let (l, drops) = crate::features::loot::from_report(&body, &ours);
+                levels = l;
+                if let Value::Object(map) = &mut *response {
+                    map.insert(
+                        "generated".to_owned(),
+                        json!({"status": body.get("status").and_then(Value::as_i64).unwrap_or(0),
+                               "winner": body.get("winner").and_then(Value::as_i64).unwrap_or(-1)}),
+                    );
+                    if !drops.is_empty() {
+                        map.insert("loot".to_owned(), json!(drops));
+                    }
+                }
+                if !drops.is_empty() {
+                    let rows: Vec<manager_store::LootRow> = drops
+                        .iter()
+                        .map(|(&template, &quantity)| manager_store::LootRow {
+                            account: account.to_owned(),
+                            source: format!("fight:{f}"),
+                            template,
+                            quantity,
+                            at: self.now(),
+                        })
+                        .collect();
+                    let _ = self.store().add_loot(&rows);
+                }
+            }
+        }
+        if levels.is_empty()
+            && let Ok(client) = self.reader(account).await
+            && let Ok(farmer) = client.farmer().await
+        {
+            levels = farmer.leeks.values().map(|l| (l.id, l.level)).collect();
+        }
+        let mut ups = Vec::new();
+        let mut list = Vec::new();
+        for (leek, new) in levels {
+            let Some((name, old)) = leeks.get_mut(&leek) else {
+                continue;
+            };
+            if new > *old {
+                let _ = self.flag_reopt(
+                    account,
+                    leek,
+                    name,
+                    format!("level {old} → {new}"),
+                    Some((*old, new)),
+                );
+                ups.push(format!("{name} {old} → {new}"));
+                list.push(json!({"leek": leek, "name": name, "from": *old, "to": new}));
+                *old = new;
+            }
+        }
+        if !list.is_empty()
+            && let Value::Object(map) = response
+        {
+            map.insert("level_ups".to_owned(), Value::Array(list));
+        }
+        ups
     }
 
     /// Sends one call: its parameters resolved from earlier answers, a garden opponent
@@ -842,6 +1039,10 @@ impl Manager {
     }
 
     fn after_execution(&self, plan: &Plan, outcome: &Outcome) -> Result<()> {
+        // A build applied: the leek's build was optimised again.
+        if let Request::LoadoutApply { account, leek, .. } = &plan.request {
+            self.store().clear_reopt(account, *leek, self.now())?;
+        }
         if let Request::AiPull { folder, .. } = &plan.request {
             for (call, result) in plan.calls.iter().zip(&outcome.results) {
                 self.store().record_deploy(&manager_store::DeployRow {

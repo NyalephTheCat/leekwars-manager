@@ -105,10 +105,11 @@ and refuses logins.
 - **Routines** (`8`): the config's routines (steps, problems, last runs); "Preview (dry run)"
   shows what each item would do (run under a pre-approval, or need approval) and, for garden
   steps, each account's shares (fights per leek, farmer and composition, with the behavior's
-  note); "Run…" (two
+  note, reserved fights); "Run…" (two
   presses) runs it: pre-approved plans run, the others wait on the Plans page; the reports of
-  recent runs.
+  recent runs (with their level-ups, loot and unlocks).
 - **Garden & tournaments**: on each account card (opened on demand: it reads every leek) the
+  leeks flagged for re-optimisation, today's loot, then the
   fights left, the farmer's, leeks' and compositions' registrations with a plan button each,
   farmer and team fight plans (count, opponent policy, pacing), a fight pack plan ("Buy a
   fight pack…", habs), "register everything"; on the leek page, the leek's tournament and

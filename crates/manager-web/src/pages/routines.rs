@@ -4,7 +4,9 @@
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use manager_protocol::{ApiError, ItemState, RoutineInfo, RoutineReport, RunOptions, RunTotals};
+use manager_protocol::{
+    ApiError, ItemState, LootLine, RoutineInfo, RoutineReport, RunOptions, RunTotals,
+};
 
 use crate::api::Api;
 use crate::components::{Badge, Ctx, ErrorBox, Loading, show};
@@ -56,9 +58,37 @@ fn report_view(r: RoutineReport) -> impl IntoView {
         (false, true) => "unattended: pre-approved plans only",
         _ => "run",
     };
+    let mut extras: Vec<String> = r
+        .level_ups
+        .iter()
+        .map(|u| {
+            format!(
+                "level-up: {} · {} {} → {} (flagged for re-optimisation)",
+                u.account, u.name, u.from, u.to
+            )
+        })
+        .collect();
+    let mut accounts: Vec<String> = r.loot.iter().map(|l| l.account.clone()).collect();
+    accounts.dedup();
+    for a in accounts {
+        let lines: Vec<LootLine> = r.loot.iter().filter(|l| l.account == a).cloned().collect();
+        extras.push(format!("loot: {a} · {}", LootLine::text(&lines)));
+    }
+    extras.extend(r.unlocks.iter().map(|u| {
+        format!(
+            "unlocked: {} · {}: {} (flagged for re-optimisation)",
+            u.account, u.leek_name, u.reason
+        )
+    }));
     view! {
         <article class="report" role="status">
             <h3>{format!("{} · {} ", r.routine, r.day)} <Badge class="" text=mode /></h3>
+            {(!extras.is_empty())
+                .then(|| {
+                    view! {
+                        <ul>{extras.into_iter().map(|e| view! { <li>{e}</li> }).collect_view()}</ul>
+                    }
+                })}
             <p class="muted">
                 {format!(
                     "{} · {}",
@@ -90,10 +120,11 @@ fn report_view(r: RoutineReport) -> impl IntoView {
                                         <td>{label}</td>
                                         <td>
                                             {format!(
-                                                "{} · {} fights left{}",
+                                                "{} · {} fights left{}{}",
                                                 d.behavior,
                                                 d.fights_left,
                                                 if d.keep > 0 { format!(", {} kept", d.keep) } else { String::new() },
+                                                if d.reserved > 0 { format!(", {} reserved", d.reserved) } else { String::new() },
                                             )}
                                         </td>
                                         <td>{d.account.clone()}</td>

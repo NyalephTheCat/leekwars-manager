@@ -19,6 +19,7 @@
 //! pack lands in the inventory (`fight_packs`) and `item/retrieve` (`template`, `quantity`)
 //! turns it into fights. Both need an `account` key.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -375,6 +376,29 @@ pub struct DailyStatus {
     pub leeks: Vec<LeekDaily>,
     /// Team compositions.
     pub compositions: Vec<CompositionDaily>,
+    /// Leeks flagged for re-optimisation (level-ups, new items or crafts), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reopt: Vec<ReoptLine>,
+    /// What the possessions gained today over the manager's fight plans (drops, trophies'
+    /// items…).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot_today: Vec<crate::features::loot::LootLine>,
+    /// What today's fights dropped, from their reports (part of `loot_today`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drops_today: Vec<crate::features::loot::LootLine>,
+}
+
+/// A leek flagged for re-optimisation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReoptLine {
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub leek_name: String,
+    /// Why.
+    pub reason: String,
+    /// Since when (Unix seconds).
+    pub at: i64,
 }
 
 /// `garden/get`, as far as the manager reads it.
@@ -518,9 +542,10 @@ impl Manager {
     /// Waits until a started fight is generated (`fight/get/<id>` answers a `status` of 1 or
     /// more), polling like the official client (1 s, then 0.5 s more each time up to 4 s;
     /// scaled by the builder's `fight_poll`), at most [`FIGHT_POLLS`] times. Returns the
-    /// fight's status and winner, or `None` when it could not tell (a read failed, or it
-    /// took too long): the caller goes on, and the site's own refusals take over.
-    pub(crate) async fn wait_for_fight(&self, account: &str, fight: u64) -> Option<(i64, i64)> {
+    /// fight (its status, winner and report), or `None` when it could not tell (a read
+    /// failed, or it took too long): the caller goes on, and the site's own refusals take
+    /// over.
+    pub(crate) async fn wait_for_fight(&self, account: &str, fight: u64) -> Option<Value> {
         let client = self.reader(account).await.ok()?;
         let base = self.fight_poll();
         let mut delay = base;
@@ -529,12 +554,13 @@ impl Manager {
                 .get(&format!("fight/get/{fight}"), CachePolicy::Bypass)
                 .await
                 .ok()?;
-            let status = f.get("status").and_then(Value::as_i64).unwrap_or(0);
-            if status >= 1 {
-                return Some((
-                    status,
-                    f.get("winner").and_then(Value::as_i64).unwrap_or(-1),
-                ));
+            // `fight/get` answers the fight, possibly wrapped in `{"fight": …}`.
+            let f = match f.get("fight") {
+                Some(inner) if inner.is_object() => inner.clone(),
+                _ => f,
+            };
+            if f.get("status").and_then(Value::as_i64).unwrap_or(0) >= 1 {
+                return Some(f);
             }
             tokio::time::sleep(delay).await;
             delay = (delay + base / 2).min(base * 4);
@@ -569,7 +595,47 @@ impl Manager {
             });
         }
         leeks.sort_by_key(|l| l.id);
+        let since = crate::routine::day_start(self.now(), &self.config().daily.timezone)?;
+        let game = self.game_data().await.ok();
+        let mut plans_loot: BTreeMap<i32, i64> = BTreeMap::new();
+        let mut drops: BTreeMap<i32, i64> = BTreeMap::new();
+        for row in self.store().loot_since(Some(account), since)? {
+            let into = if row.source.starts_with("fight:") {
+                &mut drops
+            } else {
+                &mut plans_loot
+            };
+            *into.entry(row.template).or_insert(0) += row.quantity;
+        }
+        let lines = |m: BTreeMap<i32, i64>| -> Vec<crate::features::loot::LootLine> {
+            m.into_iter()
+                .filter(|(_, q)| *q != 0)
+                .map(|(template, quantity)| crate::features::loot::LootLine {
+                    account: account.to_owned(),
+                    template,
+                    name: game.as_ref().map_or_else(
+                        || format!("#{template}"),
+                        |g| Manager::item_name(g, template),
+                    ),
+                    quantity,
+                })
+                .collect()
+        };
+        let reopt = self
+            .store()
+            .reopt_flags(Some(account))?
+            .into_iter()
+            .map(|f| ReoptLine {
+                leek: f.leek,
+                leek_name: f.leek_name,
+                reason: f.reason,
+                at: f.at,
+            })
+            .collect();
         Ok(DailyStatus {
+            reopt,
+            loot_today: lines(plans_loot),
+            drops_today: lines(drops),
             account: account.to_owned(),
             farmer_id: farmer.id,
             fights: left(garden.fights),
@@ -605,9 +671,11 @@ impl Manager {
         })
     }
 
-    /// Garden fights an account started in plans run since a time.
+    /// Garden fights an account started in plans run since a time (boss fights included:
+    /// each costs a garden fight).
     pub(crate) fn fights_started_since(&self, account: &str, since: i64) -> Result<u32> {
-        let rows = self.store().plans_run_since("garden.fight", since)?;
+        let mut rows = self.store().plans_run_since("garden.fight", since)?;
+        rows.extend(self.store().plans_run_since("garden.boss", since)?);
         let mut total = 0;
         for row in rows {
             if !row.accounts.iter().any(|a| a == account) {

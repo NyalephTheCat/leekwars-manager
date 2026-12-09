@@ -18,7 +18,10 @@
 //!   ([`features::fights`]), sessions and session-only git ([`features::session`],
 //!   [`Request::GitClone`], [`Request::GitCheckout`]).
 //! - **Daily automation**: garden fights ([`Request::GardenFight`], opponents chosen at
-//!   execution by an [`OpponentPolicy`]), tournament and battle royale registrations
+//!   execution by an [`OpponentPolicy`]; a level-up stops a leek's fights and flags it for
+//!   re-optimisation), boss fights ([`Request::GardenBoss`], started only when the
+//!   estimated odds — a [`BossPredictor`] or the account's recorded boss fights — are high
+//!   enough), loot and what it unlocks ([`features::loot`]), tournament and battle royale registrations
 //!   ([`Request::TournamentRegister`], [`Request::BrRegister`]), what is left today
 //!   ([`Manager::daily_status`]), and [`routine`]s from the config run through plans under
 //!   the pre-approvals.
@@ -44,16 +47,21 @@ pub mod secrets;
 pub use accounts::AccountInfo;
 pub use error::{Error, Result};
 pub use features::ai::{AiHealth, AiStatus, LeekAi};
+pub use features::boss::{
+    Boss, BossChoice, BossEstimate, BossLeek, BossOptions, BossPredictor, BossRecord,
+};
 pub use features::fights::{AccountHarvest, FightLine, HarvestReport};
 pub use features::forge::{AlterationLine, ComponentLine, ForgeCatalog, ForgePreview, Roll};
 pub use features::garden::{
     CompositionDaily, DailyStatus, FightTarget, LeekDaily, Opponent, OpponentPolicy,
-    OpponentPredictor, Pacing,
+    OpponentPredictor, Pacing, ReoptLine,
 };
 pub use features::inventory::{InventoryReport, MarketLine, Stack};
 pub use features::leeks::{
     AccountSummary, ItemLine, LeekDetail, LeekSummary, SavedLoadoutLine, StatLine,
 };
+pub use features::loot::{LootLine, Possessions, Unlock};
+pub use features::reopt::{LeekOptimizer, ReoptContext, Reoptimized};
 pub use features::session::SessionStatus;
 pub use features::share::{
     FightComparison, FightSource, Issue, IssueLevel, ReproduceOptions, Reproduction,
@@ -67,5 +75,5 @@ pub use plan::{Call, Change, Cost, Currency, Outcome, Plan, Request, Risk, RiskL
 pub const LAB: bool = cfg!(feature = "lab");
 
 pub use leekwars_api::Token;
-pub use manager_store::{Config, KeyScope, LogEntry, Paths, PlanState, PreApproval};
+pub use manager_store::{Config, KeyScope, LogEntry, Paths, PlanState, PreApproval, ReoptFlag};
 pub use zeroize::Zeroizing;

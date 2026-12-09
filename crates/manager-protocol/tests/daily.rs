@@ -14,8 +14,15 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(jso
 #[test]
 fn requests() {
     let r: Request = round_trip(json!({"action": "garden.fight", "account": "main",
-        "target": {"kind": "solo", "leek": 11}, "count": 3, "policy": "random", "pacing": "fast"}));
+        "target": {"kind": "solo", "leek": 11}, "count": 3, "policy": "random", "pacing": "fast",
+        "stop_on_level_up": false}));
     assert_eq!(r.action(), "garden.fight");
+    let r: Request = round_trip(
+        json!({"action": "garden.boss", "account": "main", "boss": 1,
+        "participants": [11, 12], "count": 1, "min_win": 800, "pacing": "wait",
+        "stop_on_level_up": true}),
+    );
+    assert_eq!(r.action(), "garden.boss");
     let r: Request = round_trip(json!({"action": "garden.buy_fights", "account": "main"}));
     assert_eq!(r.action(), "garden.buy_fights");
     let r: Request = round_trip(
@@ -64,7 +71,10 @@ fn daily_status_and_routines() {
         "leeks": [{"id": 11, "name": "Sprout", "level": 50, "talent": 100,
                    "tournament": false, "auto_br": null}],
         "compositions": [{"id": 5, "name": "C", "team_name": "T", "fights": 2, "talent": 9,
-                          "level": 3, "tournament": true}]
+                          "level": 3, "tournament": true}],
+        "reopt": [{"leek": 11, "leek_name": "Sprout", "reason": "level 50 → 51", "at": 3}],
+        "loot_today": [{"account": "main", "template": 206, "name": "flower", "quantity": 2}],
+        "drops_today": [{"account": "main", "template": 206, "name": "flower", "quantity": -1}]
     }));
     let _: Vec<Opponent> = round_trip(json!([{"id": 1, "name": "x", "level": 50, "talent": 3,
         "power": null, "leek_count": null, "fights": 0}]));
@@ -77,14 +87,18 @@ fn daily_status_and_routines() {
                        "message": null}],
             "error": null}],
         "totals": {"executed": 1, "failed": 0, "pending": 0, "would_run": 0, "needs_approval": 0,
-                   "nothing": 0, "done": 0, "refused": 0, "errors": 0, "fights": 3, "harvested": 0}
+                   "nothing": 0, "done": 0, "refused": 0, "errors": 0, "fights": 3, "harvested": 0},
+        "level_ups": [{"account": "main", "leek": 11, "name": "Sprout", "from": 50, "to": 51}],
+        "loot": [{"account": "main", "template": 206, "name": "flower", "quantity": 2}],
+        "unlocks": [{"account": "main", "leek": 11, "leek_name": "Sprout", "reason": "new item magnum"}]
     }));
+    assert_eq!(LootLine::text(&report.loot), "flower +2");
     assert_eq!(report.steps[0].items[0].state.as_str(), "executed");
     assert!(report.steps[0].distributions.is_empty());
     let step: StepReport = round_trip(json!({"index": 0, "action": "garden.fight",
         "label": "1 garden.fight", "items": [], "error": null,
         "distributions": [{"account": "main", "behavior": "balanced", "fights_left": 10,
-            "keep": 1, "shares": [{"kind": "solo", "name": "Sprout", "level": 50, "fights": 4},
+            "keep": 1, "reserved": 2, "shares": [{"kind": "solo", "name": "Sprout", "level": 50, "fights": 4},
                                   {"kind": "farmer", "name": "Me", "fights": 5}],
             "note": "farmer fights are open"}]}));
     assert_eq!(

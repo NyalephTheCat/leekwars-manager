@@ -443,6 +443,40 @@ fn print_outcome(outcome: &Outcome) {
             }
             Some(e) => println!("  {}. failed: {e}", r.call + 1),
         }
+        for u in r
+            .response
+            .get("level_ups")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            println!(
+                "     level-up: {} {} → {} (flagged for re-optimisation)",
+                u["name"].as_str().unwrap_or("?"),
+                u["from"],
+                u["to"]
+            );
+        }
+    }
+    if let Some(why) = &outcome.stopped {
+        println!("stopped: {why}");
+    }
+    if !outcome.loot.is_empty() {
+        println!(
+            "loot: {}",
+            outcome
+                .loot
+                .iter()
+                .map(|l| format!("{} {:+}", l.name, l.quantity))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        );
+    }
+    for u in &outcome.unlocks {
+        println!(
+            "unlocked: {}: {} (flagged for re-optimisation)",
+            u.leek_name, u.reason
+        );
     }
 }
 

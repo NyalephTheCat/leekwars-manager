@@ -798,6 +798,30 @@ pub enum Request {
         /// Whether each fight is generated before the next starts.
         #[serde(default)]
         pacing: crate::daily::Pacing,
+        /// With `wait` pacing: stop when one of the account's leeks in a fight levels up.
+        #[serde(default = "yes")]
+        stop_on_level_up: bool,
+    },
+    /// Start boss fights with some of the account's leeks (one garden fight each).
+    #[serde(rename = "garden.boss")]
+    GardenBoss {
+        /// Account.
+        account: String,
+        /// Boss id.
+        boss: u64,
+        /// The leeks (ids).
+        participants: Vec<u64>,
+        /// Fights.
+        count: u32,
+        /// Lowest estimated probability of winning, in per mille.
+        #[serde(default = "default_min_win")]
+        min_win: u32,
+        /// Whether each fight is generated before the next starts.
+        #[serde(default)]
+        pacing: crate::daily::Pacing,
+        /// With `wait` pacing: stop when a participant levels up.
+        #[serde(default = "yes")]
+        stop_on_level_up: bool,
     },
     /// Buy the 50-fight pack with habs and turn it into garden fights.
     #[serde(rename = "garden.buy_fights")]
@@ -866,6 +890,14 @@ pub enum Request {
     },
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn default_min_win() -> u32 {
+    800
+}
+
 impl Request {
     /// Action type (`ai.pull`, `loadout.apply`, …).
     pub fn action(&self) -> &'static str {
@@ -880,6 +912,7 @@ impl Request {
             Request::GitCheckout { .. } => "git.checkout",
             Request::FightReproduce { .. } => "fight.reproduce",
             Request::GardenFight { .. } => "garden.fight",
+            Request::GardenBoss { .. } => "garden.boss",
             Request::GardenBuyFights { .. } => "garden.buy_fights",
             Request::LeekCapital { .. } => "leek.capital",
             Request::TournamentRegister { .. } => "tournament.register",
@@ -964,6 +997,15 @@ pub struct Outcome {
     pub results: Vec<CallResult>,
     /// Pre-approval it ran under, if not confirmed by hand.
     pub preapproval: Option<String>,
+    /// Why the plan stopped before its last call without a failure (a leek levelled up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// Fight plans: what the account's possessions gained or lost while it ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loot: Vec<crate::daily::LootLine>,
+    /// Fight plans: what that made usable, per leek.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocks: Vec<crate::daily::Unlock>,
 }
 
 /// A computed plan, and its outcome when a pre-approval let it run at once.
