@@ -1,0 +1,5 @@
+target/
+book/
+.env
+*.tmp
+*.sqlite

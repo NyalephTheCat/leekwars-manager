@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/NyalephTheCat/leekwars-manager"
+authors = ["NyalephTheCat"]
+
+[workspace.dependencies]
+manager-core = { path = "crates/manager-core", version = "0.1.0" }
+manager-store = { path = "crates/manager-store", version = "0.1.0" }
+
+# leekwars-core: git tag until published on crates.io (local checkouts via the umbrella [patch]).
+# Needs 0.1.2 (typed account endpoints, 429 retry): `version` asks for it while the tag is
+# still v0.1.1, so only the local patch satisfies it until v0.1.2 is tagged (M-004).
+leekwars-api = { git = "https://github.com/NyalephTheCat/leekwars-core", tag = "v0.1.2", version = "0.1.2" }
+leekwars-data = { git = "https://github.com/NyalephTheCat/leekwars-core", tag = "v0.1.2", version = "0.1.2" }
+leekwars-fightlog = { git = "https://github.com/NyalephTheCat/leekwars-core", tag = "v0.1.2", version = "0.1.2" }
+
+# leekwars-lab (feature `lab`): loadout model and rules. Pulls the generator (v0.2.0) and the
+# ledger's PostgreSQL client in transitively; see M-003.
+# Pinned by commit until leekwars-lab has a tag (M-004).
+lab-loadout = { git = "https://github.com/NyalephTheCat/leekwars-lab", tag = "v0.1.0", version = "0.1.0" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dotenvy = "0.15"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+keyring = "4"
+reqwest = { version = "0.13", default-features = false }
+rpassword = "7"
+rusqlite = { version = "0.42", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "fs"] }
+toml = "1"
+wiremock = "0.6"
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,40 @@
+# Command line
+
+`lw [--read-only] [--json] [--home DIR] <command>`. `--json` prints the core's values as JSON
+(the same values the web app will receive). Commands that change an account print a plan and
+the id to confirm.
+
+| Command | What it does |
+|---|---|
+| `lw accounts [--refresh]` | accounts, key tier, session opt-in; with `--refresh`: farmer, habs, crystals, leeks |
+| `lw leeks [--account A]…` | leeks of the accounts (default: every account with a key) |
+| `lw loadout show --leek L --account A` | characteristics, capital, equipment, the worn loadout in lab-loadout's format |
+| `lw loadout apply <build> --leek L --account A` | plan applying a build (official JSON or lab-loadout TOML/JSON) |
+| `lw loadout restat --leek L --account A` | plan a restat (admin potion first; needs an `account` key or a session) |
+| `lw ai pull [--account A]… [--folder F] [--rebase]` | plan `git/pull` on the accounts |
+| `lw ai status [--account A]… [--folder F] [--dir D]` | compare the accounts' files with the local tree |
+| `lw ai assign <path> --leek L --account A` | plan giving a leek an AI |
+| `lw inventory --account A [--equipped] [--lab]` | inventory (potions and alteration items included); `--lab` prints lab-loadout's inventory JSON |
+| `lw market list --account A [--search S]` | prices and copies owned |
+| `lw market buy <item> --account A [--quantity N] [--crystals]` | plan a purchase |
+| `lw forge alter --component ID --alteration ID=N… --account A` | plan an alteration (with the server's preview) |
+| `lw git clone <url> <folder> --account A` | plan a clone (session) |
+| `lw git checkout <folder> <branch> --account A` | plan a checkout (session) |
+| `lw git status <folder> --account A` | `git/status` (session) |
+| `lw fights harvest [--account A]… [--dir D] [--limit N]` | add missing finished fights to the corpus |
+| `lw plan list [--all]` / `show <id>` / `confirm <id>` / `discard <id>` | plans |
+| `lw history [--limit N]` | the local log |
+| `lw session login\|status\|logout --account A` | sessions |
+
+Leeks are given by id or name; items by id or name (`potion_restat`).
+
+```console
+$ lw ai assign verdant/verdant.ls --leek MyLeek --account main
+plan 3fa2c1d0 · ai.assign · pending
+  1. Post leek/set-ai leek_id=12345 ai_path=verdant/verdant.ls [main · key]
+     give leek MyLeek the AI `verdant/verdant.ls`
+changes:
+  leek MyLeek · AI: verdant/old.ls → verdant/verdant.ls
+input hash: 9c1e…
+confirm within 15 minutes: lw plan confirm 3fa2c1d0 (or discard it)
+```

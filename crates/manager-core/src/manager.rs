@@ -1,0 +1,697 @@
+//! The [`Manager`]: accounts, clients, local state, and the plan → confirm engine.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use leekwars_api::{CachePolicy, Client, FarmerLeek, Token};
+use leekwars_data::GameData;
+use manager_store::{Config, LogEntry, Paths, PlanRow, PlanState, Store};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+
+use crate::accounts::{self, Account, AccountInfo};
+use crate::clock::{Clock, SystemClock};
+use crate::error::{Error, Result};
+use crate::plan::{
+    self, CallResult, Draft, Outcome, PLAN_TTL_SECONDS, ParamValue, Plan, Request, redact,
+};
+use crate::scope::{Credential, Scope, scope_of};
+use crate::secrets::{KeyringStore, SecretStore};
+
+/// A stored plan.
+fn plan_from_json(body: &Value) -> Result<Plan> {
+    Ok(Plan::deserialize(body).map_err(manager_store::StoreError::from)?)
+}
+
+/// How long game data is reused from the cache.
+const GAME_DATA_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Builder of a [`Manager`].
+#[derive(Debug)]
+pub struct ManagerBuilder {
+    paths: Paths,
+    config: Option<Config>,
+    read_only: bool,
+    secrets: Option<Arc<dyn SecretStore>>,
+    clock: Option<Arc<dyn Clock>>,
+    tokens: BTreeMap<String, Token>,
+    environment: bool,
+}
+
+impl ManagerBuilder {
+    /// Uses this config instead of reading `paths.config_file`.
+    pub fn config(mut self, config: Config) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Disables every write, local or remote (also set by `read_only = true` in the config).
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Where session tokens are kept (default: the OS keyring).
+    pub fn secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// The time source (default: the system clock).
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Adds an account with this API key (tests, embedding).
+    pub fn token(mut self, account: &str, token: Token) -> Self {
+        self.tokens.insert(account.to_lowercase(), token);
+        self
+    }
+
+    /// Whether to read `LEEKWARS_TOKEN_<NAME>` from the process environment and the config's
+    /// `env_file` (default: yes).
+    pub fn environment(mut self, yes: bool) -> Self {
+        self.environment = yes;
+        self
+    }
+
+    /// Opens the manager.
+    pub fn build(self) -> Result<Manager> {
+        let config = match self.config {
+            Some(c) => c,
+            None => Config::load(&self.paths.config_file)?,
+        };
+        let read_only = self.read_only || config.read_only;
+        let mut vars = BTreeMap::new();
+        if self.environment {
+            if let Some(file) = &config.env_file
+                && file.exists()
+            {
+                vars = accounts::read_env_file(file)?;
+            }
+            vars.extend(accounts::process_vars());
+        }
+        let accounts = accounts::discover(&config, &vars, &self.tokens);
+        let store = if read_only {
+            match Store::open_read_only(&self.paths.db_file())? {
+                Some(s) => s,
+                None => Store::in_memory()?,
+            }
+        } else {
+            Store::open(&self.paths.db_file())?
+        };
+        let base = Client::builder()
+            .base_url(config.api.base_url.clone())
+            .min_interval(Duration::from_millis(config.api.min_interval_ms))
+            .build()?;
+        Ok(Manager {
+            paths: self.paths,
+            config,
+            read_only,
+            store: Mutex::new(store),
+            accounts,
+            secrets: self.secrets.unwrap_or_else(|| Arc::new(KeyringStore)),
+            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            base,
+            game: OnceCell::new(),
+            #[cfg(feature = "lab")]
+            items: OnceCell::new(),
+        })
+    }
+}
+
+/// A computed plan, and its outcome when a pre-approval let it run at once.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Submitted {
+    /// The plan.
+    pub plan: Plan,
+    /// What it did, if it ran under a pre-approval.
+    pub outcome: Option<Outcome>,
+}
+
+/// The application core: every front-end (CLI, TUI, web, desktop) calls this and nothing
+/// else. Holds the API keys (which never leave it), the local store and the plan engine.
+#[derive(Debug)]
+pub struct Manager {
+    paths: Paths,
+    config: Config,
+    read_only: bool,
+    store: Mutex<Store>,
+    accounts: BTreeMap<String, Account>,
+    secrets: Arc<dyn SecretStore>,
+    clock: Arc<dyn Clock>,
+    base: Client,
+    game: OnceCell<Arc<GameData>>,
+    #[cfg(feature = "lab")]
+    items: OnceCell<Arc<lab_loadout::Items>>,
+}
+
+impl Manager {
+    /// A builder over these paths.
+    pub fn builder(paths: Paths) -> ManagerBuilder {
+        ManagerBuilder {
+            paths,
+            config: None,
+            read_only: false,
+            secrets: None,
+            clock: None,
+            tokens: BTreeMap::new(),
+            environment: true,
+        }
+    }
+
+    /// Whether writes are disabled.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The paths.
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// The accounts (no secrets).
+    pub fn accounts(&self) -> Vec<AccountInfo> {
+        self.accounts.values().map(Account::info).collect()
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        self.clock.now()
+    }
+
+    pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
+        // A panic while holding the lock leaves plain data behind: keep using it.
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn ensure_writable(&self, what: &str) -> Result<()> {
+        if self.read_only {
+            Err(Error::ReadOnly(what.to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn account(&self, name: &str) -> Result<&Account> {
+        self.accounts
+            .get(&name.to_lowercase())
+            .ok_or_else(|| Error::UnknownAccount(name.to_owned()))
+    }
+
+    /// Names of every account with an API key.
+    pub fn account_names(&self) -> Vec<String> {
+        self.accounts
+            .values()
+            .filter(|a| a.key.is_some())
+            .map(|a| a.name.clone())
+            .collect()
+    }
+
+    /// A client authenticated with an account's API key (with its response cache unless
+    /// read-only).
+    pub(crate) fn key_client(&self, name: &str) -> Result<Client> {
+        let account = self.account(name)?;
+        let key = account
+            .key
+            .clone()
+            .ok_or_else(|| Error::NoKey(account.name.clone()))?;
+        let cache = (!self.read_only).then(|| self.paths.api_cache(&account.name));
+        Ok(self.base.with_token(Some(key), cache))
+    }
+
+    /// The stored session token of an account, if it opted in and has one.
+    pub(crate) async fn session_token(&self, name: &str) -> Result<Option<Token>> {
+        let account = self.account(name)?;
+        if !account.session_opt_in {
+            return Ok(None);
+        }
+        let secrets = Arc::clone(&self.secrets);
+        let name = account.name.clone();
+        let secret = tokio::task::spawn_blocking(move || secrets.get(&name))
+            .await
+            .map_err(|e| Error::Secrets(e.to_string()))?
+            .map_err(Error::Secrets)?;
+        Ok(secret.map(Token::new))
+    }
+
+    pub(crate) fn secrets(&self) -> Arc<dyn SecretStore> {
+        Arc::clone(&self.secrets)
+    }
+
+    pub(crate) fn base_client(&self) -> &Client {
+        &self.base
+    }
+
+    /// A client on an account's session.
+    pub(crate) async fn session_client(&self, name: &str) -> Result<Client> {
+        let account = self.account(name)?;
+        let token = self
+            .session_token(name)
+            .await?
+            .ok_or_else(|| Error::NoSession(account.name.clone()))?;
+        Ok(self.base.with_token(Some(token), None))
+    }
+
+    pub(crate) async fn client_for(&self, name: &str, via: Credential) -> Result<Client> {
+        match via {
+            Credential::Key => self.key_client(name),
+            Credential::Session => self.session_client(name).await,
+        }
+    }
+
+    /// A client for reads: the key, else the session.
+    pub(crate) async fn reader(&self, name: &str) -> Result<Client> {
+        match self.key_client(name) {
+            Ok(c) => Ok(c),
+            Err(Error::NoKey(_)) => self.session_client(name).await,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The credential a call to `endpoint` uses for an account: the key when its tier
+    /// reaches the endpoint's scope, else the session; an error saying what is missing
+    /// otherwise.
+    pub(crate) async fn credential(
+        &self,
+        name: &str,
+        endpoint: &str,
+    ) -> Result<(Credential, Scope)> {
+        let account = self.account(name)?;
+        let scope = scope_of(endpoint);
+        if account.key.is_some() && scope.allows_key(account.key_scope) {
+            return Ok((Credential::Key, scope));
+        }
+        if self.session_token(name).await?.is_some() {
+            return Ok((Credential::Session, scope));
+        }
+        let hint = match scope {
+            Scope::Session if !account.session_opt_in => format!(
+                " (opt in with `session = true` under [accounts.{}], then `lw session login`)",
+                account.name
+            ),
+            Scope::Session => format!(
+                " (log in with `lw session login --account {}`)",
+                account.name
+            ),
+            _ => format!(
+                " (raise the key's tier and set `key_scope` under [accounts.{}], or log in a session)",
+                account.name
+            ),
+        };
+        Err(Error::NeedsScope {
+            account: account.name.clone(),
+            endpoint: endpoint.to_owned(),
+            needed: scope,
+            key: account.key_scope,
+            hint,
+        })
+    }
+
+    /// Game data (`data/get-all`), cached for a day.
+    pub async fn game_data(&self) -> Result<Arc<GameData>> {
+        self.game
+            .get_or_try_init(|| async {
+                let cache = (!self.read_only).then(|| self.paths.api_cache("public"));
+                let policy = if self.read_only {
+                    CachePolicy::Bypass
+                } else {
+                    CachePolicy::MaxAge(GAME_DATA_MAX_AGE)
+                };
+                let client = self.base.with_token(None, cache);
+                Ok::<_, Error>(Arc::new(client.game_data(policy).await?.data))
+            })
+            .await
+            .cloned()
+    }
+
+    /// The equipment catalogue of lab-loadout.
+    #[cfg(feature = "lab")]
+    pub(crate) async fn items(&self) -> Result<Arc<lab_loadout::Items>> {
+        self.items
+            .get_or_try_init(|| async {
+                let game = self.game_data().await?;
+                Ok::<_, Error>(Arc::new(lab_loadout::Items::new((*game).clone())))
+            })
+            .await
+            .cloned()
+    }
+
+    /// An item's name from the game data (`#<id>` if unknown).
+    pub(crate) fn item_name(game: &GameData, template: i32) -> String {
+        u16::try_from(template)
+            .ok()
+            .and_then(|t| game.items.get(leekwars_data::ItemId::new(t)))
+            .map_or_else(|| format!("#{template}"), |i| i.name.clone())
+    }
+
+    /// A leek of an account, by id or name.
+    pub async fn find_leek(&self, account: &str, leek: &str) -> Result<FarmerLeek> {
+        let farmer = self.key_client(account)?.farmer().await?;
+        farmer
+            .leeks
+            .into_values()
+            .find(|l| l.id.to_string() == leek || l.name.eq_ignore_ascii_case(leek))
+            .ok_or_else(|| Error::UnknownLeek {
+                account: account.to_owned(),
+                leek: leek.to_owned(),
+            })
+    }
+
+    fn log(&self, plan: &Plan, event: &str, detail: Value) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let executed = event == "executed";
+        self.store().append_log(&LogEntry {
+            seq: 0,
+            at: self.now(),
+            plan_id: Some(plan.id.clone()),
+            action: plan.action.clone(),
+            accounts: plan.accounts.clone(),
+            event: event.to_owned(),
+            detail,
+            habs: if executed { plan.cost.habs } else { 0 },
+            crystals: if executed { plan.cost.crystals } else { 0 },
+        })?;
+        Ok(())
+    }
+
+    fn new_id(&self, hash: &str) -> Result<String> {
+        let store = self.store();
+        for salt in 0u32.. {
+            let seed = format!(
+                "{hash}:{}:{salt}:{:?}",
+                self.now(),
+                std::time::Instant::now()
+            );
+            let id = plan::hex(&Sha256::digest(seed.as_bytes())[..4]);
+            if store.plan(&id)?.is_none() {
+                return Ok(id);
+            }
+        }
+        unreachable!("an unbounded search finds a free id")
+    }
+
+    /// Computes a plan. It is stored (pending, valid 15 minutes) unless the manager is
+    /// read-only, in which case it is a dry run that cannot be confirmed.
+    pub async fn plan(&self, request: Request) -> Result<Plan> {
+        let draft = self.draft(&request).await?;
+        let input_hash = plan::input_hash(&request, &draft);
+        let now = self.now();
+        let id = if self.read_only {
+            format!("dry-{}", &input_hash[..8])
+        } else {
+            self.new_id(&input_hash)?
+        };
+        let mut plan = Plan {
+            id,
+            action: request.action().to_owned(),
+            accounts: request.accounts(),
+            created_at: now,
+            expires_at: now + PLAN_TTL_SECONDS,
+            input_hash,
+            inputs: draft.inputs,
+            calls: draft.calls,
+            changes: draft.changes,
+            warnings: draft.warnings,
+            cost: draft.cost,
+            state: PlanState::Pending,
+            saved: !self.read_only,
+            preapproval: None,
+            request,
+        };
+        plan.preapproval = self.preapproval_for(&plan)?;
+        if plan.saved {
+            self.store().insert_plan(&PlanRow {
+                id: plan.id.clone(),
+                action: plan.action.clone(),
+                accounts: plan.accounts.clone(),
+                created_at: plan.created_at,
+                expires_at: plan.expires_at,
+                input_hash: plan.input_hash.clone(),
+                state: PlanState::Pending,
+                body: serde_json::to_value(&plan).map_err(manager_store::StoreError::from)?,
+                result: None,
+                executed_at: None,
+            })?;
+            self.log(&plan, "planned", json!({"calls": plan.calls.len()}))?;
+        }
+        Ok(plan)
+    }
+
+    /// Plans a request and, when a pre-approval covers it, confirms it at once.
+    pub async fn submit(&self, request: Request) -> Result<Submitted> {
+        let plan = self.plan(request).await?;
+        let outcome = match (&plan.preapproval, plan.saved, plan.calls.is_empty()) {
+            (Some(name), true, false) => Some(self.confirm_as(&plan.id, Some(name.clone())).await?),
+            _ => None,
+        };
+        let plan = if outcome.is_some() {
+            self.plan_by_id(&plan.id)?
+        } else {
+            plan
+        };
+        Ok(Submitted { plan, outcome })
+    }
+
+    /// The pre-approval covering a plan, if any: same action type, every account and leek in
+    /// its scope, the cost within its limits (habs, crystals and potions default to none),
+    /// and fewer executions in the last 24 hours than its daily maximum.
+    fn preapproval_for(&self, plan: &Plan) -> Result<Option<String>> {
+        let leeks = plan.request.leeks();
+        for p in &self.config.preapproved {
+            let covered = p.action == plan.action
+                && plan.accounts.iter().all(|a| p.covers_account(a))
+                && (p.leeks.is_empty() || leeks.iter().all(|l| p.leeks.contains(l)))
+                && plan.cost.habs <= p.max_habs.unwrap_or(0)
+                && plan.cost.crystals <= p.max_crystals.unwrap_or(0)
+                && plan.cost.potions <= p.max_potions.unwrap_or(0);
+            if !covered {
+                continue;
+            }
+            if let Some(max) = p.max_per_day {
+                let done = self
+                    .store()
+                    .executions_since(&plan.action, self.now() - 24 * 3600)?;
+                if done >= max {
+                    continue;
+                }
+            }
+            return Ok(Some(p.name.clone()));
+        }
+        Ok(None)
+    }
+
+    /// A stored plan.
+    pub fn plan_by_id(&self, id: &str) -> Result<Plan> {
+        let row = self
+            .store()
+            .plan(id)?
+            .ok_or_else(|| Error::UnknownPlan(id.to_owned()))?;
+        let mut plan = plan_from_json(&row.body)?;
+        plan.state = row.state;
+        Ok(plan)
+    }
+
+    /// Stored plans, newest first (pending only unless `all`). Pending plans past their
+    /// expiry are marked expired.
+    pub fn plans(&self, all: bool) -> Result<Vec<Plan>> {
+        let now = self.now();
+        let rows = self.store().plans(true)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut state = row.state;
+            if state == PlanState::Pending && now > row.expires_at && !self.read_only {
+                self.store()
+                    .transition(&row.id, PlanState::Pending, PlanState::Expired)?;
+                state = PlanState::Expired;
+            }
+            if !all && state != PlanState::Pending {
+                continue;
+            }
+            let mut plan = plan_from_json(&row.body)?;
+            plan.state = state;
+            out.push(plan);
+        }
+        Ok(out)
+    }
+
+    /// Discards a pending plan.
+    pub fn discard(&self, id: &str) -> Result<()> {
+        self.ensure_writable("discarding a plan")?;
+        let plan = self.plan_by_id(id)?;
+        if !self
+            .store()
+            .transition(id, PlanState::Pending, PlanState::Discarded)?
+        {
+            return Err(Error::PlanNotPending {
+                id: id.to_owned(),
+                state: plan.state,
+            });
+        }
+        self.log(&plan, "discarded", json!({}))
+    }
+
+    /// Confirms a plan: refuses if read-only, unknown, not pending or expired; recomputes it
+    /// and refuses (marking it stale) if its input hash changed; otherwise claims it
+    /// atomically (so it runs at most once), sends its calls in order (stopping at the first
+    /// failure) and logs the outcome.
+    pub async fn confirm(&self, id: &str) -> Result<Outcome> {
+        self.confirm_as(id, None).await
+    }
+
+    async fn confirm_as(&self, id: &str, preapproval: Option<String>) -> Result<Outcome> {
+        self.ensure_writable("confirming a plan")?;
+        let plan = self.plan_by_id(id)?;
+        if plan.state != PlanState::Pending {
+            return Err(Error::PlanNotPending {
+                id: id.to_owned(),
+                state: plan.state,
+            });
+        }
+        if self.now() > plan.expires_at {
+            self.store()
+                .transition(id, PlanState::Pending, PlanState::Expired)?;
+            self.log(&plan, "expired", json!({}))?;
+            return Err(Error::PlanExpired(id.to_owned()));
+        }
+        let draft = self.draft(&plan.request).await?;
+        let now_hash = plan::input_hash(&plan.request, &draft);
+        if now_hash != plan.input_hash {
+            self.store()
+                .transition(id, PlanState::Pending, PlanState::Stale)?;
+            self.log(&plan, "stale", json!({"hash": now_hash}))?;
+            return Err(Error::PlanStale {
+                id: id.to_owned(),
+                planned: plan.input_hash[..12].to_owned(),
+                now: now_hash[..12].to_owned(),
+            });
+        }
+        if !self
+            .store()
+            .transition(id, PlanState::Pending, PlanState::Executing)?
+        {
+            let state = self.plan_by_id(id)?.state;
+            return Err(Error::PlanNotPending {
+                id: id.to_owned(),
+                state,
+            });
+        }
+        let results = self.execute(&plan).await;
+        let state = if results.iter().all(|r| r.ok) && results.len() == plan.calls.len() {
+            PlanState::Executed
+        } else {
+            PlanState::Failed
+        };
+        let outcome = Outcome {
+            plan_id: id.to_owned(),
+            state,
+            results,
+            preapproval,
+        };
+        let value = serde_json::to_value(&outcome).map_err(manager_store::StoreError::from)?;
+        self.store().finish_plan(id, state, &value, self.now())?;
+        self.log(
+            &plan,
+            state.as_str(),
+            json!({"preapproval": outcome.preapproval, "calls": outcome.results.len()}),
+        )?;
+        if state == PlanState::Executed {
+            self.after_execution(&plan, &outcome)?;
+        }
+        Ok(outcome)
+    }
+
+    async fn execute(&self, plan: &Plan) -> Vec<CallResult> {
+        let mut results: Vec<CallResult> = Vec::new();
+        for (i, call) in plan.calls.iter().enumerate() {
+            let sent = async {
+                let mut form: Vec<(String, String)> = Vec::new();
+                for p in &call.params {
+                    let value = match &p.value {
+                        ParamValue::Text(t) => t.clone(),
+                        ParamValue::FromCall { call, pointer } => {
+                            let v = results
+                                .get(*call)
+                                .and_then(|r| r.response.pointer(pointer))
+                                .ok_or_else(|| {
+                                    Error::Refused(format!(
+                                        "{}: no `{pointer}` in the answer of call {}",
+                                        p.name,
+                                        call + 1
+                                    ))
+                                })?;
+                            match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            }
+                        }
+                    };
+                    form.push((p.name.clone(), value));
+                }
+                let pairs: Vec<(&str, &str)> =
+                    form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                let client = self.client_for(&call.account, call.via).await?;
+                let response: Value = client
+                    .send_form(call.method.into(), &call.endpoint, &pairs)
+                    .await?;
+                Ok::<_, Error>(response)
+            }
+            .await;
+            match sent {
+                Ok(mut response) => {
+                    redact(&mut response);
+                    results.push(CallResult {
+                        call: i,
+                        ok: true,
+                        response,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    results.push(CallResult {
+                        call: i,
+                        ok: false,
+                        response: Value::Null,
+                        error: Some(e.to_string()),
+                    });
+                    break;
+                }
+            }
+        }
+        results
+    }
+
+    fn after_execution(&self, plan: &Plan, outcome: &Outcome) -> Result<()> {
+        if let Request::AiPull { folder, .. } = &plan.request {
+            for (call, result) in plan.calls.iter().zip(&outcome.results) {
+                self.store().record_deploy(&manager_store::DeployRow {
+                    at: self.now(),
+                    account: call.account.clone(),
+                    folder: folder.clone(),
+                    plan_id: Some(plan.id.clone()),
+                    detail: result.response.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The local log, newest first.
+    pub fn history(&self, limit: u32) -> Result<Vec<LogEntry>> {
+        Ok(self.store().log(limit)?)
+    }
+
+    async fn draft(&self, request: &Request) -> Result<Draft> {
+        crate::features::draft(self, request).await
+    }
+}

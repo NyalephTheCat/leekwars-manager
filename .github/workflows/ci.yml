@@ -1,0 +1,11 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    # The live smoke test (LW_LIVE_SMOKE) never runs in CI: no tokens there.
+    uses: NyalephTheCat/leekwars-dev/.github/workflows/rust.yml@main

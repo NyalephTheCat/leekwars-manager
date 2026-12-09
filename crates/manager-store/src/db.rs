@@ -1,0 +1,599 @@
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::StoreError;
+
+/// Schema migrations, applied in order; `PRAGMA user_version` is the number applied.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE accounts (
+    name        TEXT PRIMARY KEY,
+    farmer_id   INTEGER,
+    farmer_name TEXT,
+    leeks       INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER NOT NULL
+);
+CREATE TABLE plans (
+    id          TEXT PRIMARY KEY,
+    action      TEXT NOT NULL,
+    accounts    TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    input_hash  TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    result      TEXT,
+    executed_at INTEGER
+);
+CREATE INDEX plans_state ON plans(state);
+CREATE TABLE log (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at       INTEGER NOT NULL,
+    plan_id  TEXT,
+    action   TEXT NOT NULL,
+    accounts TEXT NOT NULL,
+    event    TEXT NOT NULL,
+    detail   TEXT NOT NULL,
+    habs     INTEGER NOT NULL DEFAULT 0,
+    crystals INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX log_action ON log(action, event, at);
+CREATE TABLE deploys (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at      INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    folder  TEXT NOT NULL,
+    plan_id TEXT,
+    detail  TEXT NOT NULL
+);
+"#];
+
+/// Lifecycle of a plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanState {
+    /// Waiting for confirmation.
+    Pending,
+    /// Claimed by a confirmation; its calls are being sent.
+    Executing,
+    /// Every call succeeded.
+    Executed,
+    /// A call failed; the calls after it were not sent. Never retried.
+    Failed,
+    /// Recomputed at confirmation with a different input hash: nothing was sent.
+    Stale,
+    /// Not confirmed in time.
+    Expired,
+    /// Discarded by the user.
+    Discarded,
+}
+
+impl PlanState {
+    /// Every state.
+    pub const ALL: [PlanState; 7] = [
+        PlanState::Pending,
+        PlanState::Executing,
+        PlanState::Executed,
+        PlanState::Failed,
+        PlanState::Stale,
+        PlanState::Expired,
+        PlanState::Discarded,
+    ];
+
+    /// The stored name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanState::Pending => "pending",
+            PlanState::Executing => "executing",
+            PlanState::Executed => "executed",
+            PlanState::Failed => "failed",
+            PlanState::Stale => "stale",
+            PlanState::Expired => "expired",
+            PlanState::Discarded => "discarded",
+        }
+    }
+}
+
+impl fmt::Display for PlanState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PlanState {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        PlanState::ALL
+            .into_iter()
+            .find(|p| p.as_str() == s)
+            .ok_or_else(|| format!("unknown plan state `{s}`"))
+    }
+}
+
+/// A row of the accounts index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRow {
+    /// Account name.
+    pub name: String,
+    /// Farmer id, once seen.
+    pub farmer_id: Option<u64>,
+    /// Farmer name, once seen.
+    pub farmer_name: Option<String>,
+    /// Number of leeks.
+    pub leeks: u32,
+    /// Last refresh (Unix seconds).
+    pub updated_at: i64,
+}
+
+/// A stored plan. The plan itself is opaque JSON owned by `manager-core`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanRow {
+    /// Plan id.
+    pub id: String,
+    /// Action type (`ai.pull`, …).
+    pub action: String,
+    /// Accounts it touches.
+    pub accounts: Vec<String>,
+    /// Creation time (Unix seconds).
+    pub created_at: i64,
+    /// Expiry time (Unix seconds).
+    pub expires_at: i64,
+    /// Hash of the inputs it was computed from.
+    pub input_hash: String,
+    /// State.
+    pub state: PlanState,
+    /// The plan.
+    pub body: Value,
+    /// Execution outcome, once run.
+    pub result: Option<Value>,
+    /// Execution time.
+    pub executed_at: Option<i64>,
+}
+
+/// An entry of the local log.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LogEntry {
+    /// Sequence number (0 before insertion).
+    pub seq: i64,
+    /// Time (Unix seconds).
+    pub at: i64,
+    /// Plan concerned.
+    pub plan_id: Option<String>,
+    /// Action type.
+    pub action: String,
+    /// Accounts concerned.
+    pub accounts: Vec<String>,
+    /// What happened (`planned`, `executed`, `failed`, `stale`, `expired`, `discarded`…).
+    pub event: String,
+    /// Details (JSON, never secrets).
+    pub detail: Value,
+    /// Habs spent.
+    pub habs: u64,
+    /// Crystals spent.
+    pub crystals: u64,
+}
+
+/// An AI deployment: a folder pulled on an account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeployRow {
+    /// Time (Unix seconds).
+    pub at: i64,
+    /// Account.
+    pub account: String,
+    /// Folder on the account.
+    pub folder: String,
+    /// Plan that did it.
+    pub plan_id: Option<String>,
+    /// What the server answered (changed files, head…).
+    pub detail: Value,
+}
+
+/// The manager's SQLite database.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+fn join(accounts: &[String]) -> String {
+    accounts.join(",")
+}
+
+fn split(accounts: &str) -> Vec<String> {
+    accounts
+        .split(',')
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn json_col(text: String) -> rusqlite::Result<Value> {
+    serde_json::from_str(&text).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+impl Store {
+    /// Opens (creating it and its directory if needed) and migrates the database.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|source| StoreError::Io {
+                path: dir.to_owned(),
+                source,
+            })?;
+        }
+        Store::init(Connection::open(path)?)
+    }
+
+    /// Opens an existing, up-to-date database without the right to write (read-only runs);
+    /// `None` if there is none yet or it needs a migration.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>, StoreError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version != MIGRATIONS.len() as i64 {
+            return Ok(None);
+        }
+        Ok(Some(Store { conn }))
+    }
+
+    /// An in-memory database (tests, read-only runs).
+    pub fn in_memory() -> Result<Self, StoreError> {
+        Store::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        for (i, migration) in (0i64..).zip(MIGRATIONS).skip(version as usize) {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(migration)?;
+            tx.pragma_update(None, "user_version", i + 1)?;
+            tx.commit()?;
+        }
+        Ok(Store { conn })
+    }
+
+    /// Inserts or updates an account of the index.
+    pub fn upsert_account(&self, row: &AccountRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO accounts (name, farmer_id, farmer_name, leeks, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(name) DO UPDATE SET farmer_id = ?2, farmer_name = ?3, leeks = ?4,
+                 updated_at = ?5",
+            params![
+                row.name,
+                row.farmer_id.map(|i| i as i64),
+                row.farmer_name,
+                row.leeks,
+                row.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The accounts index, by name.
+    pub fn accounts(&self) -> Result<Vec<AccountRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, farmer_id, farmer_name, leeks, updated_at FROM accounts ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AccountRow {
+                name: r.get(0)?,
+                farmer_id: r.get::<_, Option<i64>>(1)?.map(|i| i as u64),
+                farmer_name: r.get(2)?,
+                leeks: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stores a new plan. Fails if the id exists.
+    pub fn insert_plan(&self, row: &PlanRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO plans (id, action, accounts, created_at, expires_at, input_hash, state,
+                 body, result, executed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                row.id,
+                row.action,
+                join(&row.accounts),
+                row.created_at,
+                row.expires_at,
+                row.input_hash,
+                row.state.as_str(),
+                serde_json::to_string(&row.body)?,
+                row.result.as_ref().map(serde_json::to_string).transpose()?,
+                row.executed_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn plan_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlanRow> {
+        let state: String = r.get(6)?;
+        Ok(PlanRow {
+            id: r.get(0)?,
+            action: r.get(1)?,
+            accounts: split(&r.get::<_, String>(2)?),
+            created_at: r.get(3)?,
+            expires_at: r.get(4)?,
+            input_hash: r.get(5)?,
+            state: state.parse().map_err(|e: String| {
+                rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, e.into())
+            })?,
+            body: json_col(r.get(7)?)?,
+            result: r.get::<_, Option<String>>(8)?.map(json_col).transpose()?,
+            executed_at: r.get(9)?,
+        })
+    }
+
+    const PLAN_COLUMNS: &str = "id, action, accounts, created_at, expires_at, input_hash, state, \
+                                body, result, executed_at";
+
+    /// A plan by id.
+    pub fn plan(&self, id: &str) -> Result<Option<PlanRow>, StoreError> {
+        let sql = format!("SELECT {} FROM plans WHERE id = ?1", Self::PLAN_COLUMNS);
+        Ok(self
+            .conn
+            .query_row(&sql, [id], Self::plan_from_row)
+            .optional()?)
+    }
+
+    /// Plans, newest first; only pending ones unless `all`.
+    pub fn plans(&self, all: bool) -> Result<Vec<PlanRow>, StoreError> {
+        let filter = if all { "" } else { "WHERE state = 'pending'" };
+        let sql = format!(
+            "SELECT {} FROM plans {filter} ORDER BY created_at DESC, id",
+            Self::PLAN_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], Self::plan_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Moves a plan from `from` to `to` if it is in `from`, atomically. Returns whether it
+    /// moved: this is what makes execution happen at most once.
+    pub fn transition(&self, id: &str, from: PlanState, to: PlanState) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE plans SET state = ?3 WHERE id = ?1 AND state = ?2",
+            params![id, from.as_str(), to.as_str()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Records a plan's execution outcome and final state.
+    pub fn finish_plan(
+        &self,
+        id: &str,
+        state: PlanState,
+        result: &Value,
+        at: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE plans SET state = ?2, result = ?3, executed_at = ?4 WHERE id = ?1",
+            params![id, state.as_str(), serde_json::to_string(result)?, at],
+        )?;
+        Ok(())
+    }
+
+    /// Appends to the local log; returns the entry's sequence number.
+    pub fn append_log(&self, e: &LogEntry) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO log (at, plan_id, action, accounts, event, detail, habs, crystals)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                e.at,
+                e.plan_id,
+                e.action,
+                join(&e.accounts),
+                e.event,
+                serde_json::to_string(&e.detail)?,
+                e.habs as i64,
+                e.crystals as i64
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The last `limit` log entries, newest first.
+    pub fn log(&self, limit: u32) -> Result<Vec<LogEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, plan_id, action, accounts, event, detail, habs, crystals FROM log
+             ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], |r| {
+            Ok(LogEntry {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                plan_id: r.get(2)?,
+                action: r.get(3)?,
+                accounts: split(&r.get::<_, String>(4)?),
+                event: r.get(5)?,
+                detail: json_col(r.get(6)?)?,
+                habs: r.get::<_, i64>(7)? as u64,
+                crystals: r.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Executions of an action logged since a time.
+    pub fn executions_since(&self, action: &str, since: i64) -> Result<u32, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM log WHERE action = ?1 AND event = 'executed' AND at >= ?2",
+            params![action, since],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records an AI deployment.
+    pub fn record_deploy(&self, d: &DeployRow) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO deploys (at, account, folder, plan_id, detail) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                d.at,
+                d.account,
+                d.folder,
+                d.plan_id,
+                serde_json::to_string(&d.detail)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The last deployment of each (account, folder).
+    pub fn last_deploys(&self) -> Result<Vec<DeployRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, account, folder, plan_id, detail FROM deploys d
+             WHERE seq = (SELECT MAX(seq) FROM deploys e
+                          WHERE e.account = d.account AND e.folder = d.folder)
+             ORDER BY account, folder",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DeployRow {
+                at: r.get(0)?,
+                account: r.get(1)?,
+                folder: r.get(2)?,
+                plan_id: r.get(3)?,
+                detail: json_col(r.get(4)?)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn plan(id: &str) -> PlanRow {
+        PlanRow {
+            id: id.into(),
+            action: "ai.pull".into(),
+            accounts: vec!["a".into(), "b".into()],
+            created_at: 100,
+            expires_at: 1000,
+            input_hash: "h".into(),
+            state: PlanState::Pending,
+            body: json!({"calls": []}),
+            result: None,
+            executed_at: None,
+        }
+    }
+
+    #[test]
+    fn plans_transition_once() {
+        let s = Store::in_memory().unwrap();
+        s.insert_plan(&plan("p1")).unwrap();
+        assert!(s.insert_plan(&plan("p1")).is_err());
+        assert_eq!(s.plans(false).unwrap().len(), 1);
+        assert!(
+            s.transition("p1", PlanState::Pending, PlanState::Executing)
+                .unwrap()
+        );
+        assert!(
+            !s.transition("p1", PlanState::Pending, PlanState::Executing)
+                .unwrap()
+        );
+        s.finish_plan("p1", PlanState::Executed, &json!({"ok": 1}), 200)
+            .unwrap();
+        let p = s.plan("p1").unwrap().unwrap();
+        assert_eq!(p.state, PlanState::Executed);
+        assert_eq!(p.accounts, ["a", "b"]);
+        assert_eq!(p.result, Some(json!({"ok": 1})));
+        assert!(s.plans(false).unwrap().is_empty());
+        assert_eq!(s.plans(true).unwrap().len(), 1);
+        assert!(s.plan("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn log_counts_executions() {
+        let s = Store::in_memory().unwrap();
+        for (at, event) in [(10, "executed"), (20, "planned"), (30, "executed")] {
+            s.append_log(&LogEntry {
+                seq: 0,
+                at,
+                plan_id: Some("p".into()),
+                action: "ai.pull".into(),
+                accounts: vec!["a".into()],
+                event: event.into(),
+                detail: json!({}),
+                habs: 0,
+                crystals: 0,
+            })
+            .unwrap();
+        }
+        assert_eq!(s.executions_since("ai.pull", 0).unwrap(), 2);
+        assert_eq!(s.executions_since("ai.pull", 15).unwrap(), 1);
+        assert_eq!(s.log(2).unwrap()[0].at, 30);
+    }
+
+    #[test]
+    fn accounts_and_deploys() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("x/m.sqlite")).unwrap();
+        let mut row = AccountRow {
+            name: "a".into(),
+            farmer_id: Some(5),
+            farmer_name: Some("A".into()),
+            leeks: 4,
+            updated_at: 1,
+        };
+        s.upsert_account(&row).unwrap();
+        row.leeks = 3;
+        s.upsert_account(&row).unwrap();
+        assert_eq!(s.accounts().unwrap(), vec![row]);
+        for at in [1, 2] {
+            s.record_deploy(&DeployRow {
+                at,
+                account: "a".into(),
+                folder: "v".into(),
+                plan_id: None,
+                detail: json!({}),
+            })
+            .unwrap();
+        }
+        let d = s.last_deploys().unwrap();
+        assert_eq!((d.len(), d[0].at), (1, 2));
+        drop(s);
+        // Reopening keeps the data and does not re-run migrations.
+        let s = Store::open(&dir.path().join("x/m.sqlite")).unwrap();
+        assert_eq!(s.accounts().unwrap().len(), 1);
+        drop(s);
+        let ro = Store::open_read_only(&dir.path().join("x/m.sqlite"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ro.accounts().unwrap().len(), 1);
+        assert!(
+            ro.append_log(&LogEntry {
+                seq: 0,
+                at: 0,
+                plan_id: None,
+                action: "x".into(),
+                accounts: vec![],
+                event: "x".into(),
+                detail: json!({}),
+                habs: 0,
+                crystals: 0,
+            })
+            .is_err()
+        );
+        assert!(
+            Store::open_read_only(&dir.path().join("none.sqlite"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}

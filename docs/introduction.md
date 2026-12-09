@@ -1,0 +1,42 @@
+# leekwars-manager
+
+The owner's account manager: several Leek Wars accounts driven from one place, with every
+change to an account planned, shown and confirmed before it happens.
+
+## Architecture
+
+```text
+manager-cli (lw) ─┐
+manager-server ───┤  (next: local web app, axum + Leptos)
+manager-tui ──────┤  (later)
+manager-desktop ──┘  (later, Tauri)
+        │
+        ▼
+manager-core ── plan → confirm engine, accounts and credentials, features
+   │      │
+   │      └── manager-store: config.toml, SQLite (accounts, plans, log, deployments)
+   ├── leekwars-api (leekwars-core): HTTP client, typed endpoints, rate limit
+   ├── leekwars-data, leekwars-fightlog (corpus)
+   └── lab-loadout (feature `lab`): loadout model and game rules
+```
+
+- **One core** (D-016, M-001). Front-ends hold no logic: they turn arguments into calls on
+  `manager_core::Manager` and render the serialisable values it returns (`Plan`, `Outcome`,
+  `AccountSummary`, `LeekDetail`, `InventoryReport`, `AiStatus`, `HarvestReport`…).
+- **Credentials stay in the core**: API keys (from `LEEKWARS_TOKEN_<NAME>`) and session
+  tokens (OS keyring) are never serialised, logged, stored in files or sent to a front-end.
+- **Async at the edge** (D-016): the core is tokio-based (it is an I/O edge); the store is
+  synchronous SQLite behind a mutex.
+
+## Features (slice 1)
+
+| Feature | Reads | Writes (plan → confirm) |
+|---|---|---|
+| Accounts and leeks | farmer, leeks, characteristics, capital, equipment, the worn loadout (capital inferred) | — |
+| Loadouts | — | apply a build file (official loadout JSON or lab-loadout TOML/JSON) validated by lab-loadout's rules, with a restat potion when capital moves (`loadout/create` + `loadout/apply`); restat (`leek/use-potion`, admin potion first) |
+| AI sync | compare the accounts' AI folder with a local tree | `git/pull` on all accounts; assign an AI to a leek (`leek/set-ai`) |
+| Inventory and market | every inventory list (weapons, chips, potions incl. admin restat potions, alteration items, components with their alterations, resources, schemes…), copies worn, market prices | buy with habs (`account` key) or crystals (session) |
+| Forge | — | alter a component: the plan carries the server's preview (success and break odds) |
+| Git (session) | `git/status` | `git/clone`, `git/checkout` |
+| Fights | harvest finished fights of the accounts into the fight corpus (`YYYY-MM.jsonl.zst` + `sets/mine.ids`) | — (local files only) |
+| Sessions | session status | login, logout (opt-in per account) |

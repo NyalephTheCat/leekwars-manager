@@ -1,0 +1,39 @@
+[package]
+name = "manager-core"
+description = "Application core of the Leek Wars account manager (unofficial): accounts, plan → confirm account writes, loadouts, AI sync, inventory, fight harvest, sessions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+## Loadout model and game rules from leekwars-lab (`lab-loadout`): needed to apply builds.
+## Pulls the generator and the ledger's PostgreSQL client in transitively.
+lab = ["dep:lab-loadout"]
+
+[dependencies]
+manager-store.workspace = true
+leekwars-api.workspace = true
+leekwars-data.workspace = true
+leekwars-fightlog = { workspace = true, features = ["corpus"] }
+lab-loadout = { workspace = true, optional = true }
+dotenvy.workspace = true
+keyring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true
