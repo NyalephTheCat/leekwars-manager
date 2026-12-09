@@ -4,12 +4,15 @@
 pub mod ai;
 pub mod fights;
 pub mod forge;
+pub mod garden;
 pub mod git;
 pub mod inventory;
 pub mod leeks;
 pub mod loadout;
 pub mod market;
 pub mod session;
+pub mod share;
+pub mod tournament;
 
 use crate::error::Result;
 use crate::manager::Manager;
@@ -56,6 +59,38 @@ pub(crate) async fn draft(m: &Manager, request: &Request) -> Result<Draft> {
             folder,
             branch,
         } => git::checkout_draft(m, account, folder, branch).await,
+        Request::FightReproduce {
+            account,
+            source,
+            ai,
+            fallback_ai,
+            explicit_map,
+        } => {
+            let options = share::ReproduceOptions {
+                ai: ai.clone(),
+                fallback_ai: fallback_ai.clone(),
+                explicit_map: *explicit_map,
+            };
+            share::reproduce_draft(m, account, source, &options).await
+        }
+        Request::GardenFight {
+            account,
+            target,
+            count,
+            policy,
+        } => garden::fight_draft(m, account, target, *count, *policy).await,
+        Request::TournamentRegister { account, entrants } => {
+            tournament::tournament_draft(m, account, entrants, true).await
+        }
+        Request::TournamentUnregister { account, entrants } => {
+            tournament::tournament_draft(m, account, entrants, false).await
+        }
+        Request::BrRegister { account, leeks } => {
+            tournament::br_draft(m, account, leeks, true).await
+        }
+        Request::BrUnregister { account, leeks } => {
+            tournament::br_draft(m, account, leeks, false).await
+        }
     }
 }
 

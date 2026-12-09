@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::features::garden::{FightTarget, OpponentPolicy};
+use crate::features::share::FightSource;
+use crate::features::tournament::Entrant;
 use crate::scope::{Credential, Scope};
 
 /// How long a plan can wait for its confirmation.
@@ -116,6 +119,70 @@ pub enum Request {
         /// Branch.
         branch: String,
     },
+    /// Reproduce a fight as an official test fight (test leeks, scenario, maybe a test map,
+    /// then `ai/test-scenario`).
+    #[serde(rename = "fight.reproduce")]
+    FightReproduce {
+        /// Account the test fight runs on.
+        account: String,
+        /// The fight: a site fight id, or a record's JSON text.
+        source: FightSource,
+        /// AI file (on the account) every leek plays with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai: Option<String>,
+        /// AI file for the leeks whose AI is unknown or not on the account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_ai: Option<String>,
+        /// An explicit test map (obstacles and starting cells) instead of the seed's.
+        #[serde(default)]
+        explicit_map: bool,
+    },
+    /// Start garden fights; each opponent is chosen at execution by the policy (the
+    /// garden's opponents change with every fight).
+    #[serde(rename = "garden.fight")]
+    GardenFight {
+        /// Account.
+        account: String,
+        /// Who fights: a leek (solo), the farmer, or a team composition.
+        target: FightTarget,
+        /// Fights.
+        count: u32,
+        /// How opponents are chosen.
+        #[serde(default)]
+        policy: OpponentPolicy,
+    },
+    /// Register leeks, the farmer or team compositions to the next tournaments.
+    #[serde(rename = "tournament.register")]
+    TournamentRegister {
+        /// Account.
+        account: String,
+        /// What to register.
+        entrants: Vec<Entrant>,
+    },
+    /// Unregister leeks, the farmer or team compositions from the tournaments.
+    #[serde(rename = "tournament.unregister")]
+    TournamentUnregister {
+        /// Account.
+        account: String,
+        /// What to unregister.
+        entrants: Vec<Entrant>,
+    },
+    /// Register leeks to the automatic battle royale (session only).
+    #[serde(rename = "br.register")]
+    BrRegister {
+        /// Account.
+        account: String,
+        /// Leek ids.
+        leeks: Vec<u64>,
+    },
+    /// Unregister leeks from the automatic battle royale (session only).
+    #[serde(rename = "br.unregister")]
+    BrUnregister {
+        /// Account.
+        account: String,
+        /// Leek ids.
+        leeks: Vec<u64>,
+    },
 }
 
 impl Request {
@@ -130,6 +197,12 @@ impl Request {
             Request::ForgeAlter { .. } => "forge.alter",
             Request::GitClone { .. } => "git.clone",
             Request::GitCheckout { .. } => "git.checkout",
+            Request::FightReproduce { .. } => "fight.reproduce",
+            Request::GardenFight { .. } => "garden.fight",
+            Request::TournamentRegister { .. } => "tournament.register",
+            Request::TournamentUnregister { .. } => "tournament.unregister",
+            Request::BrRegister { .. } => "br.register",
+            Request::BrUnregister { .. } => "br.unregister",
         }
     }
 
@@ -143,7 +216,13 @@ impl Request {
             | Request::MarketBuy { account, .. }
             | Request::ForgeAlter { account, .. }
             | Request::GitClone { account, .. }
-            | Request::GitCheckout { account, .. } => vec![account.clone()],
+            | Request::GitCheckout { account, .. }
+            | Request::FightReproduce { account, .. }
+            | Request::GardenFight { account, .. }
+            | Request::TournamentRegister { account, .. }
+            | Request::TournamentUnregister { account, .. }
+            | Request::BrRegister { account, .. }
+            | Request::BrUnregister { account, .. } => vec![account.clone()],
         }
     }
 
@@ -153,6 +232,21 @@ impl Request {
             Request::AiAssign { leek, .. }
             | Request::LoadoutApply { leek, .. }
             | Request::Restat { leek, .. } => vec![*leek],
+            Request::GardenFight {
+                target: FightTarget::Solo { leek },
+                ..
+            } => vec![*leek],
+            Request::TournamentRegister { entrants, .. }
+            | Request::TournamentUnregister { entrants, .. } => entrants
+                .iter()
+                .filter_map(|e| match e {
+                    Entrant::Leek { leek } => Some(*leek),
+                    _ => None,
+                })
+                .collect(),
+            Request::BrRegister { leeks, .. } | Request::BrUnregister { leeks, .. } => {
+                leeks.clone()
+            }
             _ => Vec::new(),
         }
     }
@@ -194,6 +288,55 @@ pub enum ParamValue {
         /// JSON pointer into its answer.
         pointer: String,
     },
+    /// A JSON text built from `value` with values of earlier calls' answers put in (the test
+    /// map id `test-map/new` returns, inside the scenario data `test-scenario/update` takes).
+    Json {
+        /// The JSON value, sent as text.
+        value: Value,
+        /// What to put in, and where.
+        fills: Vec<JsonFill>,
+    },
+    /// A garden opponent chosen at execution, just before the call, from the opponents the
+    /// site offers then (they change with every fight).
+    Opponent {
+        /// Who fights.
+        target: FightTarget,
+        /// How the opponent is chosen.
+        policy: OpponentPolicy,
+    },
+}
+
+/// A value of an earlier call's answer put into a [`ParamValue::Json`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonFill {
+    /// JSON pointer into the parameter's value (`/map`).
+    pub at: String,
+    /// Index of the earlier call.
+    pub call: usize,
+    /// JSON pointer into its answer.
+    pub pointer: String,
+}
+
+impl ParamValue {
+    /// The text of a [`ParamValue::Json`] with each fill taken from the answers so far;
+    /// `None` names the fill that has no value.
+    pub(crate) fn json_text(
+        value: &Value,
+        fills: &[JsonFill],
+        answer: impl Fn(usize, &str) -> Option<Value>,
+    ) -> Result<String, String> {
+        let mut out = value.clone();
+        for f in fills {
+            let v = answer(f.call, &f.pointer).ok_or_else(|| {
+                format!("no `{}` in the answer of call {}", f.pointer, f.call + 1)
+            })?;
+            let slot = out
+                .pointer_mut(&f.at)
+                .ok_or_else(|| format!("no `{}` in the parameter", f.at))?;
+            *slot = v;
+        }
+        Ok(out.to_string())
+    }
 }
 
 /// A form parameter.
@@ -262,6 +405,19 @@ impl fmt::Display for Call {
                 ParamValue::FromCall { call, pointer } => {
                     write!(f, "{}=<call {} {}> ", p.name, call + 1, pointer)?
                 }
+                ParamValue::Json { value, fills } => {
+                    let mut shown = value.clone();
+                    for fill in fills {
+                        if let Some(slot) = shown.pointer_mut(&fill.at) {
+                            *slot =
+                                Value::String(format!("<call {} {}>", fill.call + 1, fill.pointer));
+                        }
+                    }
+                    write!(f, "{}={shown} ", p.name)?
+                }
+                ParamValue::Opponent { policy, .. } => {
+                    write!(f, "{}=<opponent: {policy}> ", p.name)?
+                }
             }
         }
         write!(f, "[{} · {}]", self.account, self.via)
@@ -299,6 +455,13 @@ pub struct Cost {
     pub crystals: u64,
     /// Restat potions.
     pub potions: u32,
+    /// Garden fights started (of the account's daily fights).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fights: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// How much a [`Risk`] matters.
@@ -432,6 +595,43 @@ pub(crate) fn title(request: &Request, draft: &Draft) -> String {
             if accounts.len() == 1 { "" } else { "s" }
         ),
         _ if draft.calls.is_empty() => format!("{}: nothing to do", request.action()),
+        Request::GardenFight { target, count, .. } => format!(
+            "Start {count} {} garden fight{}",
+            target.kind(),
+            if *count == 1 { "" } else { "s" }
+        ),
+        Request::TournamentRegister { .. }
+        | Request::TournamentUnregister { .. }
+        | Request::BrRegister { .. }
+        | Request::BrUnregister { .. } => {
+            let verb = if matches!(
+                request,
+                Request::TournamentRegister { .. } | Request::BrRegister { .. }
+            ) {
+                "Register"
+            } else {
+                "Unregister"
+            };
+            let what = if request.action().starts_with("br.") {
+                "the battle royale"
+            } else {
+                "tournaments"
+            };
+            format!(
+                "{verb} {} entr{} {} {what}",
+                draft.calls.len(),
+                if draft.calls.len() == 1 { "y" } else { "ies" },
+                if verb == "Register" { "to" } else { "from" }
+            )
+        }
+        Request::FightReproduce { source, .. } => format!(
+            "Reproduce {} on leekwars.com ({} calls)",
+            match source {
+                FightSource::Fight(id) => format!("fight {id}"),
+                FightSource::Record(_) => "a fight record".to_owned(),
+            },
+            draft.calls.len()
+        ),
         Request::LoadoutApply { build_name, .. } => format!(
             "Apply build `{build_name}`{}",
             draft
@@ -478,6 +678,30 @@ pub(crate) fn risks(request: &Request, draft: &Draft) -> Vec<Risk> {
                 cost.potions,
                 if cost.potions == 1 { "" } else { "s" }
             ),
+        ));
+    }
+    if cost.fights > 0 {
+        let policy = draft
+            .calls
+            .iter()
+            .flat_map(|c| &c.params)
+            .find_map(|p| match &p.value {
+                ParamValue::Opponent { policy, .. } => Some(policy.to_string()),
+                _ => None,
+            });
+        out.push(Risk::new(
+            RiskLevel::Info,
+            "fights",
+            match policy {
+                Some(policy) => format!(
+                    "uses {} of the account's garden fights; each opponent is chosen when the fight starts ({policy})",
+                    cost.fights
+                ),
+                None => format!(
+                    "uses {} of the account's garden fights; the site picks the opponents",
+                    cost.fights
+                ),
+            },
         ));
     }
     if let Request::ForgeAlter { .. } = request {

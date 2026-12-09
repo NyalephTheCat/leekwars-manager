@@ -4,6 +4,9 @@
 //! as text or (with `--json`) as JSON. Account writes print a plan; `lw plan confirm <id>`
 //! executes it.
 
+mod daily;
+mod share;
+
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -73,6 +76,23 @@ enum Command {
     /// Fight records.
     #[command(subcommand)]
     Fights(FightsCmd),
+    /// Fights left today and tournament / battle royale registrations, per account.
+    Daily(Accounts),
+    /// Garden: the opponents offered, garden fights (plans).
+    #[command(subcommand)]
+    Garden(daily::GardenCmd),
+    /// Tournament registrations (plans).
+    #[command(subcommand)]
+    Tournament(daily::TournamentCmd),
+    /// Automatic battle royale registrations (plans; session only).
+    #[command(subcommand)]
+    Br(daily::BrCmd),
+    /// Routines from the config: list, run (through plans and pre-approvals), timers.
+    #[command(subcommand)]
+    Routine(daily::RoutineCmd),
+    /// Reproduce a fight on leekwars.com as an official test fight; compare fights.
+    #[command(subcommand)]
+    Fight(share::FightCmd),
     /// Plans of account writes.
     #[command(subcommand)]
     Plan(PlanCmd),
@@ -269,9 +289,10 @@ enum FightsCmd {
         /// Corpus directory (default: `workspace.fights_dir` in the config).
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Fights fetched per run at most.
-        #[arg(long, default_value_t = 500)]
-        limit: usize,
+        /// Fights fetched at most (default: every missing one; the rest stays queued for
+        /// the next run).
+        #[arg(long)]
+        limit: Option<usize>,
     },
 }
 
@@ -860,13 +881,45 @@ async fn run(cli: Cli) -> Result<()> {
             let status = m.git_status(&account, &folder).await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        Command::Fight(cmd) => share::run(&m, &out, cmd).await?,
+        Command::Daily(accounts) => {
+            daily::run(
+                &m,
+                &out,
+                daily::DailyCmd::Status(accounts),
+                cli.home.as_deref(),
+            )
+            .await?
+        }
+        Command::Garden(cmd) => {
+            daily::run(&m, &out, daily::DailyCmd::Garden(cmd), cli.home.as_deref()).await?
+        }
+        Command::Tournament(cmd) => {
+            daily::run(
+                &m,
+                &out,
+                daily::DailyCmd::Tournament(cmd),
+                cli.home.as_deref(),
+            )
+            .await?
+        }
+        Command::Br(cmd) => {
+            daily::run(&m, &out, daily::DailyCmd::Br(cmd), cli.home.as_deref()).await?
+        }
+        Command::Routine(cmd) => {
+            daily::run(&m, &out, daily::DailyCmd::Routine(cmd), cli.home.as_deref()).await?
+        }
         Command::Fights(FightsCmd::Harvest {
             accounts,
             dir,
             limit,
         }) => {
             let report = m
-                .harvest_fights(&targets(&m, &accounts), dir.as_deref(), limit)
+                .harvest_fights(
+                    &targets(&m, &accounts),
+                    dir.as_deref(),
+                    limit.unwrap_or(usize::MAX),
+                )
                 .await?;
             out.print(&report, |r| {
                 for a in &r.accounts {
@@ -876,9 +929,10 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                 }
                 println!(
-                    "{}: {} missing, {} added, {} left for later, {} failed",
+                    "{}: {} missing ({} queued by earlier runs), {} added, {} left for later, {} failed",
                     r.dir.display(),
                     r.missing,
+                    r.queued,
                     r.added,
                     r.left,
                     r.failed.len()

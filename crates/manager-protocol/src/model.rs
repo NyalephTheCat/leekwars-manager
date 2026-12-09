@@ -398,6 +398,9 @@ pub struct AccountHarvest {
     pub seen: usize,
     /// Of those, not in the corpus yet.
     pub new: usize,
+    /// Its previous harvest (Unix seconds).
+    #[serde(default)]
+    pub last_run: Option<i64>,
 }
 
 /// The outcome of a fight harvest.
@@ -407,8 +410,11 @@ pub struct HarvestReport {
     pub dir: String,
     /// Per account.
     pub accounts: Vec<AccountHarvest>,
-    /// Fights missing from the corpus.
+    /// Fights missing from the corpus (earlier runs' queue included).
     pub missing: usize,
+    /// Of those, queued by earlier runs.
+    #[serde(default)]
+    pub queued: usize,
     /// Fights fetched and added (0 in read-only mode).
     pub added: usize,
     /// Fights left for a later run.
@@ -541,6 +547,31 @@ pub enum ParamValue {
         /// JSON pointer into its answer.
         pointer: String,
     },
+    /// A garden opponent chosen at execution by a policy.
+    Opponent {
+        /// Who fights.
+        target: crate::daily::FightTarget,
+        /// How the opponent is chosen.
+        policy: crate::daily::OpponentPolicy,
+    },
+    /// A JSON text built from `value` with values of earlier calls' answers put in.
+    Json {
+        /// The JSON value, sent as text.
+        value: Value,
+        /// What to put in, and where.
+        fills: Vec<JsonFill>,
+    },
+}
+
+/// A value of an earlier call's answer put into a [`ParamValue::Json`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonFill {
+    /// JSON pointer into the parameter's value (`/map`).
+    pub at: String,
+    /// Index of the earlier call.
+    pub call: usize,
+    /// JSON pointer into its answer.
+    pub pointer: String,
 }
 
 impl fmt::Display for ParamValue {
@@ -548,6 +579,16 @@ impl fmt::Display for ParamValue {
         match self {
             ParamValue::Text(t) => f.write_str(t),
             ParamValue::FromCall { call, pointer } => write!(f, "<call {} {pointer}>", call + 1),
+            ParamValue::Opponent { policy, .. } => write!(f, "<opponent: {policy}>"),
+            ParamValue::Json { value, fills } => {
+                let mut shown = value.clone();
+                for fill in fills {
+                    if let Some(slot) = shown.pointer_mut(&fill.at) {
+                        *slot = Value::String(format!("<call {} {}>", fill.call + 1, fill.pointer));
+                    }
+                }
+                write!(f, "{shown}")
+            }
         }
     }
 }
@@ -600,6 +641,13 @@ pub struct Cost {
     pub crystals: u64,
     /// Restat potions.
     pub potions: u32,
+    /// Garden fights started.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fights: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// How much a [`Risk`] matters.
@@ -735,6 +783,68 @@ pub enum Request {
         /// Branch.
         branch: String,
     },
+    /// Start garden fights; each opponent is chosen at execution by the policy.
+    #[serde(rename = "garden.fight")]
+    GardenFight {
+        /// Account.
+        account: String,
+        /// Who fights.
+        target: crate::daily::FightTarget,
+        /// Fights.
+        count: u32,
+        /// How opponents are chosen.
+        #[serde(default)]
+        policy: crate::daily::OpponentPolicy,
+    },
+    /// Register to the next tournaments.
+    #[serde(rename = "tournament.register")]
+    TournamentRegister {
+        /// Account.
+        account: String,
+        /// What to register.
+        entrants: Vec<crate::daily::Entrant>,
+    },
+    /// Unregister from the tournaments.
+    #[serde(rename = "tournament.unregister")]
+    TournamentUnregister {
+        /// Account.
+        account: String,
+        /// What to unregister.
+        entrants: Vec<crate::daily::Entrant>,
+    },
+    /// Register leeks to the automatic battle royale (session only).
+    #[serde(rename = "br.register")]
+    BrRegister {
+        /// Account.
+        account: String,
+        /// Leek ids.
+        leeks: Vec<u64>,
+    },
+    /// Unregister leeks from the automatic battle royale (session only).
+    #[serde(rename = "br.unregister")]
+    BrUnregister {
+        /// Account.
+        account: String,
+        /// Leek ids.
+        leeks: Vec<u64>,
+    },
+    /// Reproduce a fight as an official test fight (session for the test endpoints).
+    #[serde(rename = "fight.reproduce")]
+    FightReproduce {
+        /// Account the test fight runs on.
+        account: String,
+        /// The fight: a site fight id, or a record's JSON text.
+        source: crate::share::FightSource,
+        /// AI file (on the account) every leek plays with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai: Option<String>,
+        /// AI file for the leeks whose AI is unknown or not on the account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_ai: Option<String>,
+        /// An explicit test map (obstacles and starting cells) instead of the seed's.
+        #[serde(default)]
+        explicit_map: bool,
+    },
 }
 
 impl Request {
@@ -749,6 +859,12 @@ impl Request {
             Request::ForgeAlter { .. } => "forge.alter",
             Request::GitClone { .. } => "git.clone",
             Request::GitCheckout { .. } => "git.checkout",
+            Request::FightReproduce { .. } => "fight.reproduce",
+            Request::GardenFight { .. } => "garden.fight",
+            Request::TournamentRegister { .. } => "tournament.register",
+            Request::TournamentUnregister { .. } => "tournament.unregister",
+            Request::BrRegister { .. } => "br.register",
+            Request::BrUnregister { .. } => "br.unregister",
         }
     }
 }

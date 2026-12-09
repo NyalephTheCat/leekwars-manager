@@ -9,7 +9,8 @@ use serde_json::Value;
 use crate::StoreError;
 
 /// Schema migrations, applied in order; `PRAGMA user_version` is the number applied.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE accounts (
     name        TEXT PRIMARY KEY,
     farmer_id   INTEGER,
@@ -50,7 +51,46 @@ CREATE TABLE deploys (
     plan_id TEXT,
     detail  TEXT NOT NULL
 );
-"#];
+"#,
+    r#"
+CREATE TABLE routine_events (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    routine TEXT NOT NULL,
+    day     TEXT NOT NULL,
+    item    TEXT NOT NULL,
+    state   TEXT NOT NULL,
+    plan_id TEXT,
+    fights  INTEGER NOT NULL DEFAULT 0,
+    at      INTEGER NOT NULL,
+    detail  TEXT NOT NULL
+);
+CREATE INDEX routine_events_day ON routine_events(routine, day, item);
+CREATE TABLE routine_runs (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    routine     TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    started_at  INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL,
+    summary     TEXT NOT NULL
+);
+CREATE TABLE routine_locks (
+    routine TEXT PRIMARY KEY,
+    since   INTEGER NOT NULL
+);
+CREATE TABLE harvest_queue (
+    fight_id   INTEGER PRIMARY KEY,
+    account    TEXT NOT NULL,
+    queued_at  INTEGER NOT NULL,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+CREATE TABLE harvest_state (
+    account  TEXT PRIMARY KEY,
+    last_run INTEGER NOT NULL,
+    seen     INTEGER NOT NULL
+);
+"#,
+];
 
 /// Lifecycle of a plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,6 +230,57 @@ pub struct DeployRow {
     pub plan_id: Option<String>,
     /// What the server answered (changed files, head…).
     pub detail: Value,
+}
+
+/// What a routine did with one item (a step's request for one account, leek…) on a day.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoutineEvent {
+    /// Routine name.
+    pub routine: String,
+    /// Day (`YYYY-MM-DD` in the routine time zone).
+    pub day: String,
+    /// Item key (step index and what it acts on).
+    pub item: String,
+    /// What happened (`executed`, `pending`, `failed`, `nothing`, `refused`, `error`…).
+    pub state: String,
+    /// The plan, if one was made.
+    pub plan_id: Option<String>,
+    /// Garden fights started.
+    pub fights: u32,
+    /// Time (Unix seconds).
+    pub at: i64,
+    /// Details (JSON, never secrets).
+    pub detail: Value,
+}
+
+/// A routine run's summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoutineRunRow {
+    /// Sequence number.
+    pub seq: i64,
+    /// Routine name.
+    pub routine: String,
+    /// Day it ran for.
+    pub day: String,
+    /// Start (Unix seconds).
+    pub started_at: i64,
+    /// End (Unix seconds).
+    pub finished_at: i64,
+    /// The run's report (JSON owned by `manager-core`).
+    pub summary: Value,
+}
+
+/// A fight waiting to be fetched into the corpus.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedFight {
+    /// Fight id.
+    pub fight_id: u64,
+    /// Account whose history listed it.
+    pub account: String,
+    /// When it was queued (Unix seconds).
+    pub queued_at: i64,
+    /// Failed fetch attempts.
+    pub attempts: u32,
 }
 
 /// The manager's SQLite database.
@@ -437,6 +528,204 @@ impl Store {
         )?)
     }
 
+    /// Plans of an action executed (or failed while executing) since a time, newest first.
+    pub fn plans_run_since(&self, action: &str, since: i64) -> Result<Vec<PlanRow>, StoreError> {
+        let sql = format!(
+            "SELECT {} FROM plans WHERE action = ?1 AND state IN ('executed', 'failed')
+             AND executed_at >= ?2 ORDER BY executed_at DESC",
+            Self::PLAN_COLUMNS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![action, since], Self::plan_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records what a routine did with an item.
+    pub fn add_routine_event(&self, e: &RoutineEvent) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO routine_events (routine, day, item, state, plan_id, fights, at, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                e.routine,
+                e.day,
+                e.item,
+                e.state,
+                e.plan_id,
+                e.fights,
+                e.at,
+                serde_json::to_string(&e.detail)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// What a routine did on a day, oldest first.
+    pub fn routine_events(
+        &self,
+        routine: &str,
+        day: &str,
+    ) -> Result<Vec<RoutineEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT routine, day, item, state, plan_id, fights, at, detail FROM routine_events
+             WHERE routine = ?1 AND day = ?2 ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![routine, day], |r| {
+            Ok(RoutineEvent {
+                routine: r.get(0)?,
+                day: r.get(1)?,
+                item: r.get(2)?,
+                state: r.get(3)?,
+                plan_id: r.get(4)?,
+                fights: r.get(5)?,
+                at: r.get(6)?,
+                detail: json_col(r.get(7)?)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records a routine run's summary.
+    pub fn add_routine_run(&self, run: &RoutineRunRow) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO routine_runs (routine, day, started_at, finished_at, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                run.routine,
+                run.day,
+                run.started_at,
+                run.finished_at,
+                serde_json::to_string(&run.summary)?
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The last runs of a routine (every routine if `None`), newest first.
+    pub fn routine_runs(
+        &self,
+        routine: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<RoutineRunRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, routine, day, started_at, finished_at, summary FROM routine_runs
+             WHERE ?1 IS NULL OR routine = ?1 ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![routine, limit], |r| {
+            Ok(RoutineRunRow {
+                seq: r.get(0)?,
+                routine: r.get(1)?,
+                day: r.get(2)?,
+                started_at: r.get(3)?,
+                finished_at: r.get(4)?,
+                summary: json_col(r.get(5)?)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Takes a routine's run lock, atomically; a lock older than `stale_before` is taken
+    /// over. Returns whether it was taken.
+    pub fn lock_routine(
+        &self,
+        routine: &str,
+        now: i64,
+        stale_before: i64,
+    ) -> Result<bool, StoreError> {
+        self.conn.execute(
+            "DELETE FROM routine_locks WHERE routine = ?1 AND since < ?2",
+            params![routine, stale_before],
+        )?;
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO routine_locks (routine, since) VALUES (?1, ?2)",
+            params![routine, now],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Releases a routine's run lock.
+    pub fn unlock_routine(&self, routine: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM routine_locks WHERE routine = ?1", [routine])?;
+        Ok(())
+    }
+
+    /// Queues fights to fetch (ids already queued are kept as they are). Returns how many
+    /// were new.
+    pub fn queue_fights(&self, fights: &[(u64, String)], at: i64) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut added = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO harvest_queue (fight_id, account, queued_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for (id, account) in fights {
+                added += stmt.execute(params![*id as i64, account, at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// The queued fights, oldest id first.
+    pub fn queued_fights(&self) -> Result<Vec<QueuedFight>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT fight_id, account, queued_at, attempts FROM harvest_queue ORDER BY fight_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(QueuedFight {
+                fight_id: r.get::<_, i64>(0)? as u64,
+                account: r.get(1)?,
+                queued_at: r.get(2)?,
+                attempts: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Removes fights from the queue (fetched, or given up).
+    pub fn dequeue_fights(&self, ids: &[u64]) -> Result<(), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("DELETE FROM harvest_queue WHERE fight_id = ?1")?;
+            for id in ids {
+                stmt.execute([*id as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Counts a failed fetch of a queued fight.
+    pub fn fight_fetch_failed(&self, id: u64, error: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE harvest_queue SET attempts = attempts + 1, last_error = ?2 WHERE fight_id = ?1",
+            params![id as i64, error],
+        )?;
+        Ok(())
+    }
+
+    /// Records an account's harvest.
+    pub fn record_harvest(&self, account: &str, at: i64, seen: usize) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO harvest_state (account, last_run, seen) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account) DO UPDATE SET last_run = ?2, seen = ?3",
+            params![account, at, seen as i64],
+        )?;
+        Ok(())
+    }
+
+    /// An account's last harvest (Unix seconds).
+    pub fn last_harvest(&self, account: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_run FROM harvest_state WHERE account = ?1",
+                [account],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Records an AI deployment.
     pub fn record_deploy(&self, d: &DeployRow) -> Result<(), StoreError> {
         self.conn.execute(
@@ -538,6 +827,83 @@ mod tests {
         assert_eq!(s.executions_since("ai.pull", 0).unwrap(), 2);
         assert_eq!(s.executions_since("ai.pull", 15).unwrap(), 1);
         assert_eq!(s.log(2).unwrap()[0].at, 30);
+    }
+
+    #[test]
+    fn routine_events_runs_and_locks() {
+        let s = Store::in_memory().unwrap();
+        for (item, state, fights) in [
+            ("0:a", "executed", 3),
+            ("0:a", "executed", 2),
+            ("1:a", "pending", 0),
+        ] {
+            s.add_routine_event(&RoutineEvent {
+                routine: "daily".into(),
+                day: "2027-01-01".into(),
+                item: item.into(),
+                state: state.into(),
+                plan_id: Some("p".into()),
+                fights,
+                at: 5,
+                detail: json!({}),
+            })
+            .unwrap();
+        }
+        let events = s.routine_events("daily", "2027-01-01").unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events.iter().map(|e| e.fights).sum::<u32>(), 5);
+        assert!(s.routine_events("daily", "2027-01-02").unwrap().is_empty());
+        assert!(s.lock_routine("daily", 100, 0).unwrap());
+        assert!(!s.lock_routine("daily", 101, 0).unwrap());
+        // A stale lock is taken over.
+        assert!(s.lock_routine("daily", 5000, 200).unwrap());
+        s.unlock_routine("daily").unwrap();
+        assert!(s.lock_routine("daily", 5001, 0).unwrap());
+        s.add_routine_run(&RoutineRunRow {
+            seq: 0,
+            routine: "daily".into(),
+            day: "2027-01-01".into(),
+            started_at: 1,
+            finished_at: 2,
+            summary: json!({"ok": true}),
+        })
+        .unwrap();
+        assert_eq!(s.routine_runs(Some("daily"), 5).unwrap().len(), 1);
+        assert_eq!(s.routine_runs(None, 5).unwrap().len(), 1);
+        assert!(s.routine_runs(Some("other"), 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn harvest_queue() {
+        let s = Store::in_memory().unwrap();
+        let n = s
+            .queue_fights(&[(5, "a".into()), (3, "a".into()), (5, "b".into())], 10)
+            .unwrap();
+        assert_eq!(n, 2);
+        s.fight_fetch_failed(3, "boom").unwrap();
+        let q = s.queued_fights().unwrap();
+        assert_eq!(q.iter().map(|f| f.fight_id).collect::<Vec<_>>(), [3, 5]);
+        assert_eq!((q[0].attempts, q[1].account.as_str()), (1, "a"));
+        s.dequeue_fights(&[3]).unwrap();
+        assert_eq!(s.queued_fights().unwrap().len(), 1);
+        assert_eq!(s.last_harvest("a").unwrap(), None);
+        s.record_harvest("a", 77, 4).unwrap();
+        s.record_harvest("a", 78, 5).unwrap();
+        assert_eq!(s.last_harvest("a").unwrap(), Some(78));
+    }
+
+    #[test]
+    fn plans_run_since() {
+        let s = Store::in_memory().unwrap();
+        s.insert_plan(&plan("p1")).unwrap();
+        s.insert_plan(&plan("p2")).unwrap();
+        s.finish_plan("p1", PlanState::Executed, &json!({}), 50)
+            .unwrap();
+        s.finish_plan("p2", PlanState::Failed, &json!({}), 10)
+            .unwrap();
+        assert_eq!(s.plans_run_since("ai.pull", 0).unwrap().len(), 2);
+        assert_eq!(s.plans_run_since("ai.pull", 20).unwrap()[0].id, "p1");
+        assert!(s.plans_run_since("other", 0).unwrap().is_empty());
     }
 
     #[test]

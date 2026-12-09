@@ -28,7 +28,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&fights)?;
     let config = format!(
         "[workspace]\nai_folder = \"verdant\"\nai_dir = \"{}\"\nfights_dir = \"{}\"\n\
-         [accounts.alpha]\nsession = true\nlogin = \"Alpha\"",
+         [accounts.alpha]\nsession = true\nlogin = \"Alpha\"\n\
+         [[preapproved]]\nname = \"demo fights\"\naction = \"garden.fight\"\n\
+         accounts = [\"*\"]\nmax_fights = 20\n\
+         [[routine]]\nname = \"daily\"\ndescription = \"garden, tournaments, harvest\"\n\
+         steps = [{{ action = \"garden.fight\", fights = 3 }}, \
+         {{ action = \"tournament.register\" }}, {{ action = \"fights.harvest\" }}]",
         tree.display(),
         fights.display()
     );
@@ -38,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and(path("/api/component/alteration-preview"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "rolls": {"life": {"points": 20}}, "probability": 0.7,
-            "break_probability": 0.1, "fits": true
+            "break_probability": 0.01, "fits": true
         })))
         .mount(site)
         .await;
@@ -70,6 +75,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 100, "data": {}})))
         .mount(site)
         .await;
+    Mock::given(path("/api/garden/get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"garden": {
+            "fights": 42, "max_fights": 100, "farmer_enabled": true, "team_enabled": true,
+            "my_compositions": [{"id": 31, "name": "Squad", "team_name": "Team", "fights": 4,
+                                 "talent": 900, "level": 10}],
+            "team_fights": 4, "max_team_fights": 10, "battle_royale_fights": 10,
+            "max_battle_royale_fights": 10, "battle_royale_enabled": true,
+            "tournaments": {"farmer": false, "leeks": [], "compositions": [31]}
+        }})))
+        .mount(site)
+        .await;
+    Mock::given(path_regex(
+        "^/api/garden/get-(leek|farmer|composition)-opponents",
+    ))
+    .respond_with(
+        ResponseTemplate::new(200).set_body_json(json!({"opponents": [
+            {"id": 201, "name": "Rival", "level": 50, "talent": 300},
+            {"id": 202, "name": "Weakling", "level": 49, "talent": 120}
+        ]})),
+    )
+    .mount(site)
+    .await;
     // Every other write succeeds (last resort).
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"set": {"id": 1}})))

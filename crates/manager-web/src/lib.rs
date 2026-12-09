@@ -6,7 +6,8 @@
 //! discarded here. It never sees a credential.
 //!
 //! Pages: accounts dashboard, leek detail, plans and history, AI sync, inventory and market,
-//! forge, fights, sessions. Keyboard: `1`–`7` switch pages, `t` toggles the theme, `Esc`
+//! forge, fights, sessions, routines (with garden and registration controls on the account
+//! cards and the leek page). Keyboard: `1`–`8` switch pages, `t` toggles the theme, `Esc`
 //! closes the plan overlay.
 //!
 //! Built for `wasm32-unknown-unknown` (see `just web`); it also compiles natively so the
@@ -37,7 +38,7 @@ pub fn start() {
 }
 
 /// The pages of the navigation bar, with their keyboard shortcut.
-const PAGES: [(&str, &str, &str); 7] = [
+const PAGES: [(&str, &str, &str); 8] = [
     ("/", "Accounts", "1"),
     ("/plans", "Plans", "2"),
     ("/ai", "AI sync", "3"),
@@ -45,6 +46,7 @@ const PAGES: [(&str, &str, &str); 7] = [
     ("/forge", "Forge", "5"),
     ("/fights", "Fights", "6"),
     ("/sessions", "Sessions", "7"),
+    ("/routines", "Routines", "8"),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +217,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("/forge") view=pages::forge::ForgePage />
                         <Route path=path!("/fights") view=pages::fights::FightsPage />
                         <Route path=path!("/sessions") view=pages::sessions::SessionsPage />
+                        <Route path=path!("/routines") view=pages::routines::RoutinesPage />
                     </Routes>
                     <ProposalOverlay />
                 </Show>

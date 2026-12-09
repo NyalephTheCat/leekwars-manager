@@ -120,6 +120,7 @@ fn account_card(a: DashboardAccount) -> impl IntoView {
                     }
                 })}
             {a.health.map(health_view)}
+            <crate::pages::daily::AccountDaily account=name.clone() />
         </section>
     }
 }

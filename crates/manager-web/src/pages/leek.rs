@@ -229,6 +229,9 @@ pub fn LeekPage() -> impl IntoView {
             }>"Refresh"</button>
         </div>
         {show(detail, detail_view)}
+        {move || {
+            view! { <crate::pages::daily::LeekDailyCard account=account() leek=leek_id() /> }
+        }}
         <section class="card">
             <h2>"Saved loadouts"</h2>
             {move || {

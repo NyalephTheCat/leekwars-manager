@@ -155,3 +155,72 @@ files from a directory (`--web-dir`, `LW_WEB_DIR`, or the checkout's `dist`) rat
 embedding them, so the Rust build never depends on the WASM build. The page loads no external
 resource. Saved loadouts are applied by turning them into the official loadout format (what
 `Request::LoadoutApply` already accepts) in the core.
+
+## M-018 — Fight reproduction: test leeks, the seed's map, one plan · 2026-12-09
+
+A fight is reproduced on the site as one `fight.reproduce` plan (D-019): a test leek per leek
+(characteristics as fought, components folded in, weapons and chips), a test scenario with
+the fight type and seed, the leeks added in fight-entity order with an AI file of the
+account, then `ai/test-scenario`. **No map by default**: the official generator draws the
+random map (obstacles, starting cells) from the seed, so leaving the map out reproduces it
+with the same random sequence; an explicit test map (fixed maps, `--explicit-map`) gives
+exact cells but skips those draws, so later random events differ. AIs: `--ai` for all, else a
+managed account's leek uses its current AI (the record does not name the AI), else
+`--fallback-ai`; without one the fight is not shareable. What a test scenario cannot hold
+(bosses, chests, turrets, war/chest-hunt/colossus fights, limits) is reported as blocking, the
+rest as approximations listed with the plan. Ids answered by earlier calls are referenced as
+before, and inside JSON parameters through `ParamValue::Json` (the map id in the scenario
+data). Results are read later (`lw fight result`, `GET /api/reproductions/{plan}`) from the
+stored outcome and compared with the source action by action. Rejected: the owner's real
+leeks in the scenario (their build today is not the fight's, and mixing real and test leeks
+may change the entity order), approximating unshareable fights, deleting the created test
+leeks after the run (an extra write with no verified effect on the shared fight).
+
+## M-019 — Garden fights: one call per fight, the opponent chosen at execution · 2026-12-09
+
+A `garden.fight` plan has one `garden/start-*-fight` call per fight whose `target_id` is a
+`ParamValue::Opponent` (target and policy): the executor reads the opponents offered just
+before the call and applies the policy (`weakest` by default, `suggested`, `strongest`,
+`predictor` through the pluggable `OpponentPredictor` trait for a lab model, or the site's
+LW+-only `batch` endpoints), and records the opponent in the call's answer. The plan's hash
+covers the fights left, the target and the policy, not the opponents. Starts refused with
+`already_has_fight_in_generation` are retried (2 s, 15 times). Rejected: choosing the
+opponents at planning (the offer changes with every fight and on every read, so the
+confirmation's recomputation would always find the plan stale, and a target must be in the
+current offer), batches by default (LW+ only, and no opponent choice).
+
+## M-020 — Pre-approvals cap garden fights per account and day · 2026-12-09
+
+`[[preapproved]] max_fights` bounds the garden fights one account may start in 24 hours
+under the entry, this plan's included, counted from the plans run (successful start calls; a
+batch call counts its size). Like the spending limits it defaults to 0 (M-007): an entry for
+`garden.fight` without it covers nothing. `max_per_day` keeps counting plan executions of the
+action across accounts. Rejected: counting the site's remaining fights (it also moves with
+fights started by hand, and the limit is about what runs unattended).
+
+## M-021 — Routines run through plans, once a day; systemd timers, no daemon · 2026-12-09
+
+A `[[routine]]` is a list of steps (actions with options) checked before it runs. Each step
+expands into requests per account, leek or composition; each is previewed, then submitted:
+what a pre-approval covers runs at once, the rest stays a pending plan (or, `--unattended`, is
+not planned and is reported as needing approval). Idempotence per day (the
+`[daily] timezone`, Paris by default, when the game's day starts) comes from per-item events
+in the store: an executed item is skipped, a garden step tops its count up to the day's
+target, a pending plan is reused; a lock keeps two runs of a routine apart; each run's report
+is stored. Scheduling is the system's: `lw routine install-timer` writes a systemd user
+service (`lw routine run <name> --unattended`) and timer (`Persistent=true`) and prints the
+`systemctl --user enable --now` command without running it. Rejected: a manager daemon or an
+in-process scheduler (a long-lived process holding credentials, and its own lifecycle to
+supervise), cron (no catch-up after a missed day, no journal), unattended runs leaving
+pending plans nobody will see (they expire unseen).
+
+## M-022 — Incremental harvest through a queue in the store · 2026-12-09
+
+The histories hold about a thousand recent fights per farmer and leek, so a capped harvest
+lost the fights it did not reach once they left the window. Missing finished fights are now
+queued in the store (`harvest_queue`, with the account that listed them); each run adds the
+new ones, fetches the queue (no limit by default, `--limit` caps it), writes the corpus in
+chunks of 500 and removes what it wrote; a fetch failing five times is given up. Records
+without a date or not finished are not written. Rejected: paging the histories back (the
+site offers no paging for them), keeping the backlog in the corpus directory (it is shared
+data, the queue is the manager's state).

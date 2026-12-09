@@ -7,4 +7,6 @@
 - [Command line](cli.md)
 - [Web app](web.md)
 - [Sessions and security](session.md)
+- [Daily automation](daily.md)
+- [Fight reproduction](share.md)
 - [Decisions](decisions.md)

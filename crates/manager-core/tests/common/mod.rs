@@ -219,3 +219,50 @@ pub async fn received(server: &MockServer, endpoint: &str) -> Vec<(String, Strin
         })
         .collect()
 }
+
+fn fight_entity(id: i32, name: &str, team: i32, farmer: i64, cell: u32) -> Value {
+    json!({
+        "id": id, "name": name, "type": 0, "team": team, "farmer": farmer, "level": 50,
+        "summon": false, "cellPos": cell, "life": 800, "strength": 200, "wisdom": 0,
+        "agility": 0, "resistance": 0, "science": 0, "magic": 0, "frequency": 110,
+        "cores": 5, "ram": 8, "tp": 12, "mp": 4, "skin": 1, "hat": null,
+        "equipment": {"weapons": [37], "chips": [1, 2],
+                      "components": [{"template": 290}]}
+    })
+}
+
+/// A finished farmer fight (fight reproduction tests): Sprout (farmer 7, account alpha)
+/// against a rival (farmer 8 is account beta, whose leek 11 is also named Sprout).
+pub fn fight_record(id: u64, rival_farmer: i64, rival_name: &str) -> Value {
+    let bulb = json!({
+        "id": 2, "name": "puny_bulb", "type": 1, "team": 1, "farmer": 7, "level": 50,
+        "summon": true, "owner": 0, "cellPos": 101, "life": 100, "strength": 0,
+        "wisdom": 0, "agility": 0, "resistance": 0, "science": 0, "magic": 0,
+        "frequency": 0, "cores": 1, "ram": 6, "tp": 6, "mp": 3
+    });
+    let data = json!({
+        "version": 1,
+        "map": {"width": 18, "height": 18, "type": 2,
+                "obstacles": {"35": 1, "122": 2, "200": 1}},
+        "leeks": [
+            fight_entity(0, "Sprout", 1, 7, 100),
+            fight_entity(1, rival_name, 2, rival_farmer, 500),
+            bulb
+        ],
+        "actions": [[0], [6, 1], [7, 0], [8, 0, 12, 4], [6, 2], [7, 1], [5, 1]],
+        "dead": {"77": true}, "ops": {}
+    });
+    let rival = if rival_farmer == 8 { LEEK } else { 77 };
+    let mut record = json!({
+        "id": id, "type": 1, "context": 2, "status": 2, "seed": 4242, "winner": 1,
+        "date": 1, "year": 2026, "tournament": -1, "views": 0, "starter": 7,
+        "report": {"duration": 2, "win": 1}, "trophies": [], "comments": [],
+        "farmers1": {"7": {"id": 7, "name": "Farmer7"}},
+        "farmers2": {"9": {"id": rival_farmer, "name": "Rival"}}
+    });
+    record["leeks1"] = json!([{"id": LEEK, "name": "Sprout", "level": 50, "farmer": 7}]);
+    record["leeks2"] =
+        json!([{"id": rival, "name": rival_name, "level": 50, "farmer": rival_farmer}]);
+    record["data"] = data;
+    record
+}

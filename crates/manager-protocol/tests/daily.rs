@@ -1,0 +1,83 @@
+//! JSON shapes of the daily automation: garden fights, registrations, routines.
+
+use manager_protocol::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(json: Value) -> T {
+    let value: T = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&value).unwrap(), json);
+    value
+}
+
+#[test]
+fn requests() {
+    let r: Request = round_trip(json!({"action": "garden.fight", "account": "main",
+        "target": {"kind": "solo", "leek": 11}, "count": 3, "policy": "weakest"}));
+    assert_eq!(r.action(), "garden.fight");
+    let r: Request = round_trip(json!({"action": "tournament.register", "account": "main",
+        "entrants": [{"kind": "leek", "leek": 11}, {"kind": "farmer"}, {"kind": "team", "composition": 5}]}));
+    assert_eq!(r.action(), "tournament.register");
+    let r: Request =
+        round_trip(json!({"action": "br.unregister", "account": "main", "leeks": [11]}));
+    assert_eq!(r.action(), "br.unregister");
+    // The policy defaults to the weakest opponent.
+    let r: Request = serde_json::from_value(json!({"action": "garden.fight", "account": "a",
+        "target": {"kind": "farmer"}, "count": 1}))
+    .unwrap();
+    assert!(matches!(
+        r,
+        Request::GardenFight {
+            policy: OpponentPolicy::Weakest,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn opponent_parameters_and_fight_costs() {
+    let p: Param = round_trip(json!({"name": "target_id", "value": {"opponent":
+        {"target": {"kind": "team", "composition": 5}, "policy": "predictor"}}}));
+    assert_eq!(p.value.to_string(), "<opponent: predictor>");
+    let c: Cost = round_trip(json!({"habs": 0, "crystals": 0, "potions": 0, "fights": 4}));
+    assert_eq!(c.fights, 4);
+    // Plans without fights keep their old shape.
+    let c: Cost = round_trip(json!({"habs": 1, "crystals": 0, "potions": 0}));
+    assert_eq!(c.fights, 0);
+}
+
+#[test]
+fn daily_status_and_routines() {
+    let _: DailyStatus = round_trip(json!({
+        "account": "main", "farmer_id": 7, "fights": 40, "max_fights": 100,
+        "team_fights": 0, "max_team_fights": 10, "br_fights": 10, "max_br_fights": 10,
+        "farmer_fights_enabled": true, "team_fights_enabled": true, "br_enabled": true,
+        "tournaments_enabled": true, "lwplus": false, "farmer_tournament": true,
+        "leeks": [{"id": 11, "name": "Sprout", "level": 50, "talent": 100,
+                   "tournament": false, "auto_br": null}],
+        "compositions": [{"id": 5, "name": "C", "team_name": "T", "fights": 2, "talent": 9,
+                          "level": 3, "tournament": true}]
+    }));
+    let _: Vec<Opponent> = round_trip(json!([{"id": 1, "name": "x", "level": 50, "talent": 3,
+        "power": null, "leek_count": null, "fights": 0}]));
+    let report: RoutineReport = round_trip(json!({
+        "routine": "daily", "day": "2027-01-01", "dry_run": false, "unattended": true,
+        "started_at": 1, "finished_at": 2,
+        "steps": [{"index": 0, "action": "garden.fight", "label": "1 garden.fight",
+            "items": [{"item": "0:main:solo:11", "account": "main", "title": "Start 3 solo garden fights",
+                       "state": "executed", "plan_id": "ab", "preapproval": "fights", "fights": 3,
+                       "message": null}],
+            "error": null}],
+        "totals": {"executed": 1, "failed": 0, "pending": 0, "would_run": 0, "needs_approval": 0,
+                   "nothing": 0, "done": 0, "refused": 0, "errors": 0, "fights": 3, "harvested": 0}
+    }));
+    assert_eq!(report.steps[0].items[0].state.as_str(), "executed");
+    let _: RoutineInfo = round_trip(json!({"name": "daily", "description": null,
+        "steps": [{"index": 0, "action": "fights.harvest", "label": "1 fights.harvest", "summary": "accounts: all"}],
+        "problems": [], "runs": [{"day": "2027-01-01", "started_at": 1, "finished_at": 2,
+        "unattended": false, "totals": {"executed": 0, "failed": 0, "pending": 0, "would_run": 0,
+        "needs_approval": 0, "nothing": 0, "done": 0, "refused": 0, "errors": 0, "fights": 0, "harvested": 3}}]}));
+    let o: RunOptions = serde_json::from_value(json!({"dry_run": true})).unwrap();
+    assert!(o.dry_run && !o.unattended && !o.force);
+}

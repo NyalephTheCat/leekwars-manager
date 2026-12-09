@@ -6,12 +6,13 @@ design (D-017) in `manager-core`, so every front-end behaves the same.
 ## Plan
 
 A front-end turns an action into a `Request` (`ai.pull`, `ai.assign`, `loadout.apply`,
-`leek.restat`, `market.buy`, `forge.alter`, `git.clone`, `git.checkout`) and calls
+`leek.restat`, `market.buy`, `forge.alter`, `git.clone`, `git.checkout`, `fight.reproduce`) and calls
 `Manager::plan` (or `Manager::submit`). Planning **reads** the accounts and produces a `Plan`:
 
 - `calls`: the exact API calls, in order: account, credential (key or session), scope the
   endpoint needs, method, endpoint and every form parameter. A parameter can refer to an
-  earlier call's answer (`loadout/apply` takes the `set_id` that `loadout/create` returns);
+  earlier call's answer (`loadout/apply` takes the `set_id` that `loadout/create` returns),
+  also inside a JSON parameter (the test map id in a test scenario's data);
 - `changes`: what changes, before → after (capital per characteristic, weapons and chips
   added or removed, component slots, habs, potions, the leek's AI, a folder's branch…);
 - `warnings`, `cost` (habs, crystals, restat potions);
@@ -58,8 +59,9 @@ closed.
 A `[[preapproved]]` entry lets `Manager::submit` confirm a plan at once when **all** of these
 hold: same action type; every account in its `accounts` (`"*"` for all); every leek in its
 `leeks` (if given); the plan's habs, crystals and potions within `max_habs`, `max_crystals`,
-`max_potions` (**default 0**: a pre-approval never spends unless it says how much); fewer
-executions of the action in the last 24 hours than `max_per_day`. The plan is still computed,
+`max_potions` (**default 0**: a pre-approval never spends unless it says how much); the plan's
+garden fights, plus those the account started in the last 24 hours, within `max_fights`
+(default 0 as well); fewer executions of the action in the last 24 hours than `max_per_day`. The plan is still computed,
 stored, hash-checked and logged; the outcome names the pre-approval. Anything else waits for
 `lw plan confirm`.
 

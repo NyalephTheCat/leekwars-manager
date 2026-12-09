@@ -17,6 +17,14 @@
 //!   [`Request::MarketBuy`]), the forge ([`Request::ForgeAlter`]), fight harvest
 //!   ([`features::fights`]), sessions and session-only git ([`features::session`],
 //!   [`Request::GitClone`], [`Request::GitCheckout`]).
+//! - **Daily automation**: garden fights ([`Request::GardenFight`], opponents chosen at
+//!   execution by an [`OpponentPolicy`]), tournament and battle royale registrations
+//!   ([`Request::TournamentRegister`], [`Request::BrRegister`]), what is left today
+//!   ([`Manager::daily_status`]), and [`routine`]s from the config run through plans under
+//!   the pre-approvals.
+//! - **Fight reproduction** ([`features::share`]): a fight as an official test fight
+//!   ([`Request::FightReproduce`]: test leeks, scenario with the seed, the run), what cannot be
+//!   expressed, the official link and the comparison with the source.
 //! - **Credentials per call** ([`scope`]): an API key reaches the endpoints up to its tier
 //!   (`player`, `account`); `session` endpoints use a logged-in session kept in the OS
 //!   keyring ([`secrets`]).
@@ -29,6 +37,7 @@ mod error;
 pub mod features;
 mod manager;
 pub mod plan;
+pub mod routine;
 pub mod scope;
 pub mod secrets;
 
@@ -37,11 +46,20 @@ pub use error::{Error, Result};
 pub use features::ai::{AiHealth, AiStatus, LeekAi};
 pub use features::fights::{AccountHarvest, FightLine, HarvestReport};
 pub use features::forge::{AlterationLine, ComponentLine, ForgeCatalog, ForgePreview, Roll};
+pub use features::garden::{
+    CompositionDaily, DailyStatus, FightTarget, LeekDaily, Opponent, OpponentPolicy,
+    OpponentPredictor,
+};
 pub use features::inventory::{InventoryReport, MarketLine, Stack};
 pub use features::leeks::{
     AccountSummary, ItemLine, LeekDetail, LeekSummary, SavedLoadoutLine, StatLine,
 };
 pub use features::session::SessionStatus;
+pub use features::share::{
+    FightComparison, FightSource, Issue, IssueLevel, ReproduceOptions, Reproduction,
+    ReproductionResult,
+};
+pub use features::tournament::Entrant;
 pub use manager::{Manager, ManagerBuilder, Submitted};
 pub use plan::{Call, Change, Cost, Currency, Outcome, Plan, Request, Risk, RiskLevel};
 

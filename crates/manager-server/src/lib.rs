@@ -22,8 +22,10 @@
 //! Unofficial: not affiliated with Leek Wars.
 
 mod api;
+mod daily;
 mod error;
 mod security;
+mod share;
 mod web;
 
 use std::future::Future;

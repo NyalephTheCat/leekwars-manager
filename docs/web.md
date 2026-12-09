@@ -96,13 +96,25 @@ and refuses logins.
   probability is within the cap (`[forge] max_break_percent`); the core refuses it otherwise.
 - **Fights** (`6`): the account's recent fights (type, context, result, sides, a link to the
   fight on leekwars.com); "Harvest every account" adds missing finished fights to the corpus
-  (counts only when read-only).
+  (counts only when read-only); "Reproduce" on a finished fight plans an official test fight
+  with the same conditions (options: AI for unknown leeks, explicit map), and the
+  reproductions that ran show their official link and comparison (see
+  [Fight reproduction](share.md)).
 - **Sessions** (`7`): each account's session (opted in, stored, accepted by the site); log in
   (login, password, and the two-factor code when asked) and out.
+- **Routines** (`8`): the config's routines (steps, problems, last runs); "Preview (dry run)"
+  shows what each item would do (run under a pre-approval, or need approval); "Run…" (two
+  presses) runs it: pre-approved plans run, the others wait on the Plans page; the reports of
+  recent runs.
+- **Garden & tournaments**: on each account card (opened on demand: it reads every leek) the
+  fights left, the farmer's, leeks' and compositions' registrations with a plan button each,
+  farmer and team fight plans, "register everything"; on the leek page, the leek's
+  tournament and battle royale registrations, solo fight plans (count, opponent policy) and
+  the opponents offered now.
 
 A new plan opens in an overlay over the page (`Esc` closes it; it stays on the Plans page).
 The theme follows the system and toggles with `t` or the Theme button; every control is a
-native button, link or form field, focus is visible, and `1`–`7` switch pages when no field
+native button, link or form field, focus is visible, and `1`–`8` switch pages when no field
 has the focus.
 
 ## Build and checks

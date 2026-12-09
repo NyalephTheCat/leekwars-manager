@@ -726,3 +726,68 @@ async fn harvest_counts_only_when_read_only() {
     assert_eq!(report.accounts[0].seen, 2);
     assert_eq!((report.missing, report.added, report.left), (2, 0, 2));
 }
+
+#[tokio::test]
+async fn fight_reproduction_plans_and_results() {
+    let a = app("[accounts.alpha]\nsession = true", false).await;
+    a.e.secrets.set("alpha", "sess-alpha").unwrap();
+    for (id, record) in [
+        (5000, fight_record(5000, 8, "Sprout")),
+        (9000, fight_record(9000, 8, "Sprout")),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/fight/get/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(record))
+            .mount(&a.e.server)
+            .await;
+    }
+    for (endpoint, answer) in [
+        ("test-leek/new", json!({"id": 31})),
+        ("test-leek/update", json!({})),
+        ("test-scenario/new", json!({"id": 52})),
+        ("test-scenario/update", json!({})),
+        ("test-scenario/add-leek", json!({})),
+        ("ai/test-scenario", json!({"fight": 9000})),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/api/{endpoint}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&a.e.server)
+            .await;
+    }
+    let request = proto::Request::FightReproduce {
+        account: "alpha".into(),
+        source: proto::FightSource::Fight(5000),
+        ai: None,
+        fallback_ai: None,
+        explicit_map: false,
+    };
+    let submitted: proto::Submitted = a
+        .ok(a.post(
+            proto::routes::PLANS,
+            serde_json::to_value(&request).unwrap(),
+        ))
+        .await;
+    let plan = submitted.plan;
+    assert_eq!(plan.action, "fight.reproduce");
+    assert_eq!(plan.calls.len(), 9);
+    let core = a.e.manager.plan_by_id(&plan.id).unwrap();
+    assert_eq!(
+        serde_json::to_value(&core).unwrap(),
+        serde_json::to_value(&plan).unwrap()
+    );
+    // Before it runs there is no result.
+    let (status, _, _) = a
+        .send(a.get(&proto::routes::reproduction(&plan.id, 0)))
+        .await;
+    assert_ne!(status, StatusCode::OK);
+    let outcome: proto::Outcome = a
+        .ok(a.post(&proto::routes::confirm(&plan.id), json!({})))
+        .await;
+    assert_eq!(outcome.state, proto::PlanState::Executed);
+    let result: proto::ReproductionResult =
+        a.ok(a.get(&proto::routes::reproduction(&plan.id, 0))).await;
+    assert_eq!(result.fight_id, 9000);
+    assert_eq!(result.url, "https://leekwars.com/fight/9000");
+    assert!(result.comparison.unwrap().identical);
+}

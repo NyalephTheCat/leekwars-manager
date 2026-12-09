@@ -25,6 +25,12 @@
 //! | `POST` | `/api/plans/{id}/confirm` | → [`crate::Outcome`] |
 //! | `POST` | `/api/plans/{id}/discard` | → `{}` |
 //! | `GET` | `/api/history?limit=` | `Vec<`[`crate::LogEntry`]`>` |
+//! | `GET` | `/api/accounts/{account}/daily` | [`crate::DailyStatus`] |
+//! | `GET` | `/api/accounts/{account}/opponents?kind=&id=` | `Vec<`[`crate::Opponent`]`>` (`kind`: `solo` with a leek id, `farmer`, `team` with a composition id) |
+//! | `GET` | `/api/routines` | `Vec<`[`crate::RoutineInfo`]`>` |
+//! | `GET` | `/api/routines/runs?routine=&limit=` | `Vec<`[`crate::RoutineReport`]`>` |
+//! | `POST` | `/api/routines/{name}/run` | [`crate::RunOptions`] → [`crate::RoutineReport`] |
+//! | `GET` | `/api/reproductions/{plan}?wait=` | [`crate::ReproductionResult`] (a `fight.reproduce` plan that ran) |
 
 /// Root of the API.
 pub const API: &str = "/api";
@@ -42,6 +48,10 @@ pub const HISTORY: &str = "/api/history";
 pub const AI_STATUS: &str = "/api/ai/status";
 /// Fight harvest.
 pub const HARVEST: &str = "/api/fights/harvest";
+/// Routines.
+pub const ROUTINES: &str = "/api/routines";
+/// Results of fight reproductions, by plan.
+pub const REPRODUCTIONS: &str = "/api/reproductions";
 
 /// Percent-encodes a path segment or query value (everything but unreserved characters).
 pub fn encode(text: &str) -> String {
@@ -146,9 +156,42 @@ pub fn discard(id: &str) -> String {
     format!("{PLANS}/{}/discard", encode(id))
 }
 
+/// `/api/accounts/{account}/daily`.
+pub fn daily(name: &str) -> String {
+    account(name, "/daily")
+}
+
+/// `/api/accounts/{account}/opponents?kind=&id=`.
+pub fn opponents(name: &str, target: &crate::FightTarget) -> String {
+    let query = match target {
+        crate::FightTarget::Solo { leek } => format!("kind=solo&id={leek}"),
+        crate::FightTarget::Farmer => "kind=farmer".to_owned(),
+        crate::FightTarget::Team { composition } => format!("kind=team&id={composition}"),
+    };
+    account(name, &format!("/opponents?{query}"))
+}
+
+/// `/api/routines/{name}/run`.
+pub fn routine_run(name: &str) -> String {
+    format!("{ROUTINES}/{}/run", encode(name))
+}
+
+/// `/api/routines/runs?routine=&limit=`.
+pub fn routine_runs(routine: Option<&str>, limit: u32) -> String {
+    match routine {
+        Some(r) => format!("{ROUTINES}/runs?routine={}&limit={limit}", encode(r)),
+        None => format!("{ROUTINES}/runs?limit={limit}"),
+    }
+}
+
 /// `/api/history?limit=`.
 pub fn history(limit: u32) -> String {
     format!("{HISTORY}?limit={limit}")
+}
+
+/// `/api/reproductions/{plan}?wait=` (seconds to wait for the site to finish the fight).
+pub fn reproduction(plan: &str, wait: u64) -> String {
+    format!("{REPRODUCTIONS}/{}?wait={wait}", encode(plan))
 }
 
 #[cfg(test)]
@@ -167,5 +210,17 @@ mod tests {
         assert_eq!(confirm("3fa2c1d0"), "/api/plans/3fa2c1d0/confirm");
         assert_eq!(ai_status(Some("my/ai")), "/api/ai/status?folder=my%2Fai");
         assert_eq!(encode("é&/"), "%C3%A9%26%2F");
+        assert_eq!(daily("main"), "/api/accounts/main/daily");
+        assert_eq!(
+            opponents("main", &crate::FightTarget::Solo { leek: 4 }),
+            "/api/accounts/main/opponents?kind=solo&id=4"
+        );
+        assert_eq!(
+            opponents("main", &crate::FightTarget::Farmer),
+            "/api/accounts/main/opponents?kind=farmer"
+        );
+        assert_eq!(routine_run("daily"), "/api/routines/daily/run");
+        assert_eq!(routine_runs(None, 5), "/api/routines/runs?limit=5");
+        assert_eq!(reproduction("ab12", 5), "/api/reproductions/ab12?wait=5");
     }
 }

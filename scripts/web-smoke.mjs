@@ -212,6 +212,25 @@ try {
     await waitFor('the session state', hasText('no session'));
     await shot('sessions');
   });
+  await step('routines: a dry-run preview of the daily routine', async () => {
+    await go('/routines', 'Recent runs');
+    await waitFor('the routine', hasText('garden, tournaments, harvest'));
+    await click('button', 'Preview (dry run)');
+    await waitFor('the report', hasText('dry run: nothing stored or sent'));
+    await waitFor('a pre-approved item', 'document.body.innerText.toLowerCase().includes("would run")');
+    await shot('routines');
+  });
+  await step('account card: garden & tournaments, a garden fight plan', async () => {
+    await go('/', 'Farmer7');
+    await click('details.daily summary');
+    await waitFor('the counters', hasText('garden fights 42/100'));
+    await click('details.daily button', 'Plan farmer fights');
+    await waitFor('the fight plan', hasText('farmer garden fights'));
+    await waitFor('the opponent chosen at execution', hasText('<opponent: weakest>'));
+    await shot('garden-plan');
+    await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+    await waitFor('the overlay to close', 'document.querySelector(".overlay") === null');
+  });
   await step('keyboard: 1 goes to the dashboard, t toggles the theme', async () => {
     const before = await evaluate('document.documentElement.dataset.theme || ""');
     await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 't' }))`);

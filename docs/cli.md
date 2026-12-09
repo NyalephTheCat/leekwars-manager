@@ -21,7 +21,19 @@ the id to confirm.
 | `lw git clone <url> <folder> --account A` | plan a clone (session) |
 | `lw git checkout <folder> <branch> --account A` | plan a checkout (session) |
 | `lw git status <folder> --account A` | `git/status` (session) |
-| `lw fights harvest [--account A]… [--dir D] [--limit N]` | add missing finished fights to the corpus |
+| `lw fights harvest [--account A]… [--dir D] [--limit N]` | add missing finished fights to the corpus, incrementally (a queue in the store keeps what is left for the next run) |
+| `lw daily [--account A]…` | fights left (garden, team, battle royale) and tournament / battle royale registrations |
+| `lw garden opponents --account A (--leek L \| --farmer \| --composition C)` | the opponents the garden offers now |
+| `lw garden fight --account A (--leek L \| --farmer \| --composition C) [--count N] [--policy P]` | plan garden fights; each opponent is chosen when its fight starts (`weakest`, `suggested`, `strongest`, `predictor`, `batch`) |
+| `lw tournament register\|unregister --account A [--leek L]… [--farmer] [--composition C]…` | plan tournament (un)registrations |
+| `lw br register\|unregister --account A [--leek L]…` | plan automatic battle royale (un)registrations (session) |
+| `lw routine list` | the config's routines, their problems and last runs |
+| `lw routine run <name> [--dry-run] [--unattended] [--force]` | run a routine through plans: pre-approved plans run, the others wait (with `--unattended`: are not planned); once a day (see [Daily automation](daily.md)) |
+| `lw routine runs [--routine R] [--limit N]` | reports of past runs |
+| `lw routine install-timer <name> --at HH:MM [--dir D]` | write a systemd user timer running `lw routine run <name> --unattended` daily; prints the `systemctl --user enable --now` command (enables nothing) |
+| `lw fight reproduce <fight\|record.json> --account A [--ai P] [--fallback-ai P] [--explicit-map] [--dry-run]` | plan an official test fight reproducing a fight (session for the test endpoints); `--dry-run`: the scenario, what is not expressible and the calls, no plan (see [Fight reproduction](share.md)) |
+| `lw fight result <plan> [--wait S]` | the official link of a reproduction that ran, and its comparison with the source |
+| `lw fight compare <a> <b>` | compare two fights (ids or record files): winner, map, leeks, first differing action |
 | `lw plan list [--all]` / `show <id>` / `confirm <id>` / `discard <id>` | plans |
 | `lw history [--limit N]` | the local log |
 | `lw session login\|status\|logout --account A` | sessions |

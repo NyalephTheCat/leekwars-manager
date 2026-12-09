@@ -15,6 +15,7 @@ use tokio::sync::OnceCell;
 use crate::accounts::{self, Account, AccountInfo};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
+use crate::features::garden::OpponentPredictor;
 use crate::plan::{
     self, CallResult, Draft, Outcome, PLAN_TTL_SECONDS, ParamValue, Plan, Request, redact,
 };
@@ -25,6 +26,13 @@ use crate::secrets::{KeyringStore, SecretStore};
 fn plan_from_json(body: &Value) -> Result<Plan> {
     Ok(Plan::deserialize(body).map_err(manager_store::StoreError::from)?)
 }
+
+/// How long to wait before starting a garden fight again while the previous one is being
+/// generated (the site refuses with `already_has_fight_in_generation`).
+const BUSY_RETRY: Duration = Duration::from_secs(2);
+
+/// How many times a garden fight start is retried while the site is busy.
+const BUSY_RETRIES: u32 = 15;
 
 /// How long game data is reused from the cache.
 const GAME_DATA_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
@@ -39,9 +47,24 @@ pub struct ManagerBuilder {
     clock: Option<Arc<dyn Clock>>,
     tokens: BTreeMap<String, Token>,
     environment: bool,
+    predictor: Option<Arc<dyn OpponentPredictor>>,
+    busy_retry: Duration,
 }
 
 impl ManagerBuilder {
+    /// Installs a fight predictor for the `predictor` opponent policy of garden fights.
+    pub fn predictor(mut self, predictor: Arc<dyn OpponentPredictor>) -> Self {
+        self.predictor = Some(predictor);
+        self
+    }
+
+    /// How long to wait before retrying a garden fight start while the site is still
+    /// generating the previous fight (default 2 s).
+    pub fn busy_retry(mut self, wait: Duration) -> Self {
+        self.busy_retry = wait;
+        self
+    }
+
     /// Uses this config instead of reading `paths.config_file`.
     pub fn config(mut self, config: Config) -> Self {
         self.config = Some(config);
@@ -120,6 +143,8 @@ impl ManagerBuilder {
             game: OnceCell::new(),
             #[cfg(feature = "lab")]
             items: OnceCell::new(),
+            predictor: self.predictor,
+            busy_retry: self.busy_retry,
         })
     }
 }
@@ -148,6 +173,8 @@ pub struct Manager {
     game: OnceCell<Arc<GameData>>,
     #[cfg(feature = "lab")]
     items: OnceCell<Arc<lab_loadout::Items>>,
+    predictor: Option<Arc<dyn OpponentPredictor>>,
+    busy_retry: Duration,
 }
 
 impl Manager {
@@ -161,7 +188,14 @@ impl Manager {
             clock: None,
             tokens: BTreeMap::new(),
             environment: true,
+            predictor: None,
+            busy_retry: BUSY_RETRY,
         }
+    }
+
+    /// The installed fight predictor, if any.
+    pub(crate) fn predictor(&self) -> Option<Arc<dyn OpponentPredictor>> {
+        self.predictor.clone()
     }
 
     /// Whether writes are disabled.
@@ -406,13 +440,23 @@ impl Manager {
     /// Computes a plan. It is stored (pending, valid 15 minutes) unless the manager is
     /// read-only, in which case it is a dry run that cannot be confirmed.
     pub async fn plan(&self, request: Request) -> Result<Plan> {
+        self.make_plan(request, !self.read_only).await
+    }
+
+    /// Computes a plan without storing it (a dry run that cannot be confirmed), with the
+    /// pre-approval that would cover it.
+    pub async fn preview(&self, request: Request) -> Result<Plan> {
+        self.make_plan(request, false).await
+    }
+
+    async fn make_plan(&self, request: Request, store: bool) -> Result<Plan> {
         let draft = self.draft(&request).await?;
         let input_hash = plan::input_hash(&request, &draft);
         let now = self.now();
-        let id = if self.read_only {
-            format!("dry-{}", &input_hash[..8])
-        } else {
+        let id = if store {
             self.new_id(&input_hash)?
+        } else {
+            format!("dry-{}", &input_hash[..8])
         };
         let mut plan = Plan {
             id,
@@ -429,7 +473,7 @@ impl Manager {
             warnings: draft.warnings,
             cost: draft.cost,
             state: PlanState::Pending,
-            saved: !self.read_only,
+            saved: store,
             preapproval: None,
             request,
         };
@@ -478,9 +522,21 @@ impl Manager {
                 && (p.leeks.is_empty() || leeks.iter().all(|l| p.leeks.contains(l)))
                 && plan.cost.habs <= p.max_habs.unwrap_or(0)
                 && plan.cost.crystals <= p.max_crystals.unwrap_or(0)
-                && plan.cost.potions <= p.max_potions.unwrap_or(0);
+                && plan.cost.potions <= p.max_potions.unwrap_or(0)
+                && plan.cost.fights <= p.max_fights.unwrap_or(0);
             if !covered {
                 continue;
+            }
+            if plan.cost.fights > 0 {
+                let max = p.max_fights.unwrap_or(0);
+                let since = self.now() - 24 * 3600;
+                let mut within = true;
+                for account in &plan.accounts {
+                    within &= self.fights_started_since(account, since)? + plan.cost.fights <= max;
+                }
+                if !within {
+                    continue;
+                }
             }
             if let Some(max) = p.max_per_day {
                 let done = self
@@ -618,6 +674,7 @@ impl Manager {
     async fn execute(&self, plan: &Plan) -> Vec<CallResult> {
         let mut results: Vec<CallResult> = Vec::new();
         for (i, call) in plan.calls.iter().enumerate() {
+            let mut chosen = None;
             let sent = async {
                 let mut form: Vec<(String, String)> = Vec::new();
                 for p in &call.params {
@@ -639,21 +696,59 @@ impl Manager {
                                 other => other.to_string(),
                             }
                         }
+                        ParamValue::Opponent { target, policy } => {
+                            let opponent =
+                                self.choose_opponent(&call.account, target, *policy).await?;
+                            let id = opponent.id.to_string();
+                            chosen = Some(opponent);
+                            id
+                        }
+                        ParamValue::Json { value, fills } => {
+                            ParamValue::json_text(value, fills, |call, pointer| {
+                                results
+                                    .get(call)
+                                    .and_then(|r| r.response.pointer(pointer))
+                                    .cloned()
+                            })
+                            .map_err(|e| Error::Refused(format!("{}: {e}", p.name)))?
+                        }
                     };
                     form.push((p.name.clone(), value));
                 }
                 let pairs: Vec<(&str, &str)> =
                     form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 let client = self.client_for(&call.account, call.via).await?;
-                let response: Value = client
-                    .send_form(call.method.into(), &call.endpoint, &pairs)
-                    .await?;
+                let mut attempt = 0;
+                let response: Value = loop {
+                    match client
+                        .send_form(call.method.into(), &call.endpoint, &pairs)
+                        .await
+                    {
+                        // The site generates one fight at a time: wait for the previous one.
+                        Err(leekwars_api::ApiError::Api { error, .. })
+                            if call.endpoint.starts_with("garden/start-")
+                                && error.contains("already_has_fight_in_generation")
+                                && attempt < BUSY_RETRIES =>
+                        {
+                            attempt += 1;
+                            tokio::time::sleep(self.busy_retry).await;
+                        }
+                        other => break other?,
+                    }
+                };
                 Ok::<_, Error>(response)
             }
             .await;
             match sent {
                 Ok(mut response) => {
                     redact(&mut response);
+                    if let (Some(opponent), Value::Object(map)) = (chosen, &mut response) {
+                        // Which opponent was chosen (the plan only names the policy).
+                        map.insert(
+                            "opponent".to_owned(),
+                            serde_json::to_value(opponent).unwrap_or(Value::Null),
+                        );
+                    }
                     results.push(CallResult {
                         call: i,
                         ok: true,

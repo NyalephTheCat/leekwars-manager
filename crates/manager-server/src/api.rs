@@ -16,10 +16,10 @@ use crate::AppState;
 use crate::error::Failure;
 use crate::security;
 
-type ApiResult<T> = Result<Json<T>, Failure>;
+pub(crate) type ApiResult<T> = Result<Json<T>, Failure>;
 
 /// A core value as the protocol type of the same shape (they are checked to match).
-fn dto<A: Serialize, B: DeserializeOwned>(value: &A) -> Result<B, Failure> {
+pub(crate) fn dto<A: Serialize, B: DeserializeOwned>(value: &A) -> Result<B, Failure> {
     serde_json::to_value(value)
         .and_then(serde_json::from_value)
         .map_err(|e| Failure::internal(format!("protocol mismatch: {e}")))
@@ -52,6 +52,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/plans/{id}/confirm", post(confirm))
         .route("/api/plans/{id}/discard", post(discard))
         .route(proto::routes::HISTORY, get(history))
+        .merge(crate::daily::routes())
+        .merge(crate::share::routes())
 }
 
 /// Exchanges the one-time launch token for the API key (once per server run).

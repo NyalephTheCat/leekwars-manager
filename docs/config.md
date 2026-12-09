@@ -31,7 +31,26 @@ name = "deploy verdant"
 action = "ai.pull"
 accounts = ["*"]
 max_per_day = 10
+
+[[preapproved]]
+name = "daily garden"
+action = "garden.fight"
+accounts = ["*"]
+max_fights = 100                        # garden fights per account and 24 hours (default 0)
+
+[daily]
+timezone = "Europe/Paris"               # the day a routine runs once in
+
+[[routine]]
+name = "daily"
+steps = [
+    { action = "garden.fight", fights = "all", keep = 2 },
+    { action = "tournament.register" },
+    { action = "fights.harvest" },
+]
 ```
+
+Routines, their step options and pre-approval examples: [Daily automation](daily.md).
 
 Accounts are every `[accounts.<name>]` table plus every `LEEKWARS_TOKEN_<NAME>` variable of
 the process environment or the `env_file` (only `LEEKWARS_TOKEN*` entries are read from it).

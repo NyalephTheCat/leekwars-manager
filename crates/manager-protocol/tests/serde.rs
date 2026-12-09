@@ -143,7 +143,8 @@ fn reads_round_trip() {
         "breaks": 0.6, "rolls": [{"stat": "life", "current": "0", "points": "20"}],
         "max_break_percent": 25, "blocked": "too likely to break", "raw": {"fits": true}}));
     let _: HarvestReport = round_trip(json!({"dir": "/data/fights", "accounts":
-        [{"account": "main", "seen": 3, "new": 1}], "missing": 1, "added": 0, "left": 1, "failed": []}));
+        [{"account": "main", "seen": 3, "new": 1, "last_run": null}], "missing": 1, "queued": 0,
+        "added": 0, "left": 1, "failed": []}));
     let _: LogEntry = round_trip(
         json!({"seq": 1, "at": 5, "plan_id": "x", "action": "ai.pull",
         "accounts": ["a"], "event": "planned", "detail": {"calls": 1}, "habs": 0, "crystals": 0}),

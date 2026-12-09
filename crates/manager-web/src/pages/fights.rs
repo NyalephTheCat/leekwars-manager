@@ -8,8 +8,13 @@ use manager_protocol::{ApiError, FightLine, HarvestReport, HarvestRequest};
 use crate::api::Api;
 use crate::components::{AccountPicker, Ctx, ErrorBox, Loading, show};
 use crate::format;
+use crate::pages::reproduce::{ReproduceSettings, ReproductionCard, reproduce_button};
 
-fn fights_view(list: Vec<FightLine>) -> impl IntoView {
+fn fights_view(
+    list: Vec<FightLine>,
+    settings: ReproduceSettings,
+    account: String,
+) -> impl IntoView {
     if list.is_empty() {
         return view! { <p class="muted">"No recent fight."</p> }.into_any();
     }
@@ -23,6 +28,7 @@ fn fights_view(list: Vec<FightLine>) -> impl IntoView {
                     <th scope="col">"Result"</th>
                     <th scope="col">"Sides"</th>
                     <th scope="col">"Fight"</th>
+                    <th scope="col">"Share"</th>
                 </tr>
             </thead>
             <tbody>
@@ -56,6 +62,11 @@ fn fights_view(list: Vec<FightLine>) -> impl IntoView {
                                         {format!("#{}", f.id)}
                                     </a>
                                 </td>
+                                <td>
+                                    {f
+                                        .finished
+                                        .then(|| reproduce_button(settings, account.clone(), f.id))}
+                                </td>
                             </tr>
                         }
                     })
@@ -71,9 +82,10 @@ fn harvest_view(r: HarvestReport) -> impl IntoView {
         <div role="status">
             <p>
                 {format!(
-                    "{}: {} missing, {} added, {} left for later, {} failed",
+                    "{}: {} missing ({} queued by earlier runs), {} added, {} left for later, {} failed",
                     r.dir,
                     r.missing,
+                    r.queued,
                     r.added,
                     r.left,
                     r.failed.len(),
@@ -98,6 +110,7 @@ fn harvest_view(r: HarvestReport) -> impl IntoView {
 #[component]
 pub fn FightsPage() -> impl IntoView {
     let ctx = Ctx::get();
+    let settings = ReproduceSettings::new();
     let limit = RwSignal::new(30usize);
     let fights = LocalResource::new(move || {
         let (account, limit) = (ctx.account.get(), limit.get());
@@ -135,8 +148,12 @@ pub fn FightsPage() -> impl IntoView {
                     </select>
                 </label>
             </div>
-            {show(fights, fights_view)}
+            {show(
+                fights,
+                move |list| fights_view(list, settings, ctx.account.get_untracked()),
+            )}
         </section>
+        <ReproductionCard settings />
         <section class="card">
             <h2>"Harvest"</h2>
             <p class="muted">

@@ -141,6 +141,11 @@ pub struct PreApproval {
     /// Restat potions one plan may use.
     #[serde(default)]
     pub max_potions: Option<u32>,
+    /// Garden fights one account may start in 24 hours under this pre-approval (this plan's
+    /// fights included). Like the spending limits it defaults to none: a pre-approval of
+    /// `garden.fight` covers nothing until it says how many fights.
+    #[serde(default)]
+    pub max_fights: Option<u32>,
 }
 
 impl PreApproval {
@@ -148,6 +153,100 @@ impl PreApproval {
     pub fn covers_account(&self, account: &str) -> bool {
         self.accounts.iter().any(|a| a == "*" || a == account)
     }
+}
+
+/// Settings of the daily automation (`[daily]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DailyConfig {
+    /// Time zone whose calendar day a routine runs once in (IANA name). The game's day
+    /// (fight counts, tournaments) starts at midnight in Paris.
+    pub timezone: String,
+}
+
+impl Default for DailyConfig {
+    fn default() -> Self {
+        DailyConfig {
+            timezone: "Europe/Paris".to_owned(),
+        }
+    }
+}
+
+/// The keyword `all` (every remaining fight).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum All {
+    /// `"all"`.
+    All,
+}
+
+/// How many fights a routine step starts: a number, or `"all"` remaining.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FightCount {
+    /// This many.
+    Count(u32),
+    /// Every remaining fight.
+    All(All),
+}
+
+/// One step of a routine: an action and its options. Which options apply depends on the
+/// action (`garden.fight`, `tournament.register`, `tournament.unregister`, `br.register`,
+/// `br.unregister`, `ai.pull`, `fights.harvest`); the core checks them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutineStep {
+    /// Action.
+    pub action: String,
+    /// A label for the summary.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Accounts (`"*"` or empty: every account with an API key).
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    /// Leeks, by id or name (`"*"` or empty: every leek of the accounts).
+    #[serde(default)]
+    pub leeks: Vec<String>,
+    /// `garden.fight`: `solo` (default), `farmer` or `team`.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// `garden.fight`: fights per leek (solo), per account (farmer) or per composition
+    /// (team), or `"all"` remaining (shared by the leeks for solo).
+    #[serde(default)]
+    pub fights: Option<FightCount>,
+    /// `garden.fight`: fights each account keeps unspent.
+    #[serde(default)]
+    pub keep: Option<u32>,
+    /// `garden.fight`: how opponents are chosen (`weakest`, `suggested`, `strongest`,
+    /// `predictor`, `batch`).
+    #[serde(default)]
+    pub policy: Option<String>,
+    /// `tournament.*`: what to register (`leeks`, `farmer`, `teams`; empty: all three).
+    #[serde(default)]
+    pub entrants: Vec<String>,
+    /// `ai.pull`: folder (default: `[workspace] ai_folder`).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// `ai.pull`: rebase instead of merge.
+    #[serde(default)]
+    pub rebase: bool,
+    /// `fights.harvest`: fights fetched at most (default: every missing one).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// A named sequence of steps (`[[routine]]`), run by `lw routine run <name>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routine {
+    /// Name (letters, digits, `-` and `_`).
+    pub name: String,
+    /// What it is for.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Steps, in order.
+    #[serde(default)]
+    pub steps: Vec<RoutineStep>,
 }
 
 /// The configuration file (`config.toml`).
@@ -168,6 +267,11 @@ pub struct Config {
     pub accounts: BTreeMap<String, AccountConfig>,
     /// Pre-approved actions.
     pub preapproved: Vec<PreApproval>,
+    /// Daily automation settings.
+    pub daily: DailyConfig,
+    /// Routines (`[[routine]]`).
+    #[serde(rename = "routine")]
+    pub routines: Vec<Routine>,
 }
 
 impl Config {
@@ -219,6 +323,11 @@ impl Config {
     pub fn key_scope(&self, name: &str) -> KeyScope {
         self.account(name).key_scope.unwrap_or(self.api.key_scope)
     }
+
+    /// A routine by name.
+    pub fn routine(&self, name: &str) -> Option<&Routine> {
+        self.routines.iter().find(|r| r.name == name)
+    }
 }
 
 #[cfg(test)]
@@ -255,10 +364,56 @@ mod tests {
         assert_eq!(c.key_scope("main"), KeyScope::Account);
         assert_eq!(c.key_scope("alt"), KeyScope::Player);
         assert!(c.account("main").session);
-        assert!(c.preapproved[0].covers_account("heaven"));
+        assert!(c.preapproved[0].covers_account("beta"));
         assert_eq!(c.api.min_interval_ms, 200);
         assert_eq!(c.forge.max_break_percent, 10);
         assert_eq!(Config::default().forge.max_break_percent, 2);
+    }
+
+    #[test]
+    fn parses_routines() {
+        let c = Config::parse(
+            r#"
+            [daily]
+            timezone = "UTC"
+            [[preapproved]]
+            name = "fights"
+            action = "garden.fight"
+            accounts = ["*"]
+            max_fights = 100
+            [[routine]]
+            name = "daily"
+            steps = [
+                { action = "garden.fight", fights = "all", keep = 2, policy = "weakest" },
+                { action = "garden.fight", target = "farmer", fights = 5, accounts = ["main"] },
+                { action = "tournament.register", entrants = ["leeks", "farmer"] },
+            ]
+            [[routine]]
+            name = "harvest"
+            [[routine.steps]]
+            action = "fights.harvest"
+            limit = 1000
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.daily.timezone, "UTC");
+        assert_eq!(c.preapproved[0].max_fights, Some(100));
+        let daily = c.routine("daily").unwrap();
+        assert_eq!(daily.steps.len(), 3);
+        assert_eq!(daily.steps[0].fights, Some(FightCount::All(All::All)));
+        assert_eq!(daily.steps[1].fights, Some(FightCount::Count(5)));
+        assert_eq!(c.routine("harvest").unwrap().steps[0].limit, Some(1000));
+        assert_eq!(Config::default().daily.timezone, "Europe/Paris");
+        assert!(
+            Config::parse(
+                "[[routine]]\nname = \"x\"\nsteps = [{ action = \"a\", fights = \"some\" }]"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse("[[routine]]\nname = \"x\"\nsteps = [{ action = \"a\", nope = 1 }]")
+                .is_err()
+        );
     }
 
     #[test]
