@@ -279,7 +279,13 @@ pub struct Fighter {
     pub name: String,
     /// Level.
     pub level: u16,
+    /// Level-locked: at the maximum level or with its experience blocked (`xp_blocked`).
+    /// `equalize` gives it no catch-up fights.
+    pub locked: bool,
 }
+
+/// The maximum leek level: a leek there cannot level up.
+pub const MAX_LEVEL: u16 = 301;
 
 /// What a behavior gives each leek and the farmer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -350,20 +356,40 @@ pub fn distribute(
             );
         }
         Behavior::Equalize => {
+            // Level-locked leeks (maximum level, blocked experience) cannot catch up: they
+            // get no catch-up fights and do not hold the others back.
             let top = leeks.iter().map(|l| l.level).max().unwrap_or(0);
-            let gaps: Vec<u32> = leeks.iter().map(|l| u32::from(top - l.level)).collect();
+            let gaps: Vec<u32> = leeks
+                .iter()
+                .map(|l| {
+                    if l.locked {
+                        0
+                    } else {
+                        u32::from(top - l.level)
+                    }
+                })
+                .collect();
             if gaps.iter().any(|&g| g > 0) {
                 plan.note = Some(format!(
                     "levels {}: the lowest first, until level {top}",
                     leeks
                         .iter()
-                        .map(|l| format!("{} L{}", l.name, l.level))
+                        .map(|l| format!(
+                            "{} L{}{}",
+                            l.name,
+                            l.level,
+                            if l.locked { " (locked)" } else { "" }
+                        ))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
                 shared(&mut plan, gaps, None);
             } else {
-                plan.note = Some(format!("every leek is level {top}: balanced"));
+                plan.note = Some(if leeks.iter().all(|l| l.locked) {
+                    "every leek is level-locked: balanced".to_owned()
+                } else {
+                    format!("the leeks that can level are at level {top}: balanced")
+                });
                 shared(
                     &mut plan,
                     leeks.iter().map(weight).collect(),
@@ -1162,10 +1188,31 @@ impl Run<'_> {
                 let client = self.m.reader(&account).await?;
                 let farmer = client.farmer().await?;
                 let garden = self.m.garden(&client).await?;
-                Ok::<_, Error>((farmer, garden))
+                // Level locks matter only to `equalize`; blocked experience is only in the
+                // private leek data, read for the leeks below the maximum level.
+                let mut locked = BTreeSet::new();
+                if behavior == Some(Behavior::Equalize) {
+                    for l in farmer.leeks.values() {
+                        let blocked = if l.level >= MAX_LEVEL {
+                            true
+                        } else {
+                            client
+                                .leek_private(l.id, leekwars_api::CachePolicy::Refresh)
+                                .await?
+                                .other
+                                .get("xp_blocked")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false)
+                        };
+                        if blocked {
+                            locked.insert(l.id);
+                        }
+                    }
+                }
+                Ok::<_, Error>((farmer, garden, locked))
             }
             .await;
-            let (farmer, garden) = match state {
+            let (farmer, garden, locked) = match state {
                 Ok(s) => s,
                 Err(e) => {
                     let mut r = self.item(
@@ -1201,6 +1248,7 @@ impl Run<'_> {
                             id: l.id,
                             name: l.name.clone(),
                             level: l.level,
+                            locked: false,
                         },
                     )
                 });
@@ -1213,6 +1261,7 @@ impl Run<'_> {
                             id: l.id,
                             name: l.name.clone(),
                             level: l.level,
+                            locked: locked.contains(&l.id),
                         })
                         .collect();
                     if b == Behavior::Solo {
@@ -2027,7 +2076,26 @@ mod tests {
             id,
             name: name.into(),
             level,
+            locked: level >= MAX_LEVEL,
         }
+    }
+
+    #[test]
+    fn equalize_leaves_level_locked_leeks_out() {
+        let none = BTreeMap::new();
+        // A max-level leek and a blocked one: only the free low leek catches up.
+        let mut blocked = leek(3, "Blocked", 40);
+        blocked.locked = true;
+        let leeks = [leek(1, "Max", MAX_LEVEL), leek(2, "Low", 100), blocked];
+        let eq = distribute(Behavior::Equalize, 30, &leeks, true, &none, &none);
+        assert_eq!(eq.leeks, vec![0, 30, 0]);
+        assert!(eq.note.as_deref().unwrap().contains("Blocked L40 (locked)"));
+        // Every leek locked: balanced, farmer included.
+        let all = [leek(1, "A", MAX_LEVEL), leek(2, "B", MAX_LEVEL)];
+        let eq = distribute(Behavior::Equalize, 30, &all, true, &none, &none);
+        assert_eq!(eq.leeks.iter().sum::<u32>() + eq.farmer, 30);
+        assert!(eq.farmer > 0);
+        assert!(eq.note.as_deref().unwrap().contains("level-locked"));
     }
 
     fn map(pairs: &[(&str, u32)]) -> BTreeMap<String, u32> {

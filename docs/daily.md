@@ -211,7 +211,7 @@ shares out each account's solo and farmer fights (the site counts them together)
 | `farmer` | every fight to the farmer |
 | `solo_balanced` | shared by the selected leeks, by `weights` (default 1 each) |
 | `balanced` | shared by the leeks and the farmer, by `weights` (`farmer` too); without farmer fights open, by the leeks only |
-| `equalize` | to the leeks below the highest selected level, in proportion to their gap (the lowest first); once the levels are equal, as `balanced` |
+| `equalize` | to the leeks below the highest selected level, in proportion to their gap (the lowest first); **level-locked leeks** (level 301, or experience blocked: `xp_blocked`) get no catch-up fights; once the leeks that can level are equal — or when every leek is locked — as `balanced` |
 | `todolist` | the counts of `todo` (per day, topped up like `fights = N`), leeks in id order then the farmer, within the fights left |
 
 Shares are split by largest remainders (10 fights at 2:1:1 give 5, 3, 2). With a behavior,

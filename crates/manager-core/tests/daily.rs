@@ -928,6 +928,18 @@ async fn two_leeks(e: &Env) {
         json!({"id": 9001, "status": 2, "winner": 1}),
     )
     .await;
+    // `equalize` reads blocked experience from the private leek data.
+    for (id, name, level) in [(LEEK, "Sprout", 50), (12, "Bud", 40)] {
+        get(
+            &e.server,
+            &format!("leek/get-private/{id}"),
+            "key-alpha",
+            json!({"id": id, "name": name, "level": level, "capital": 0, "talent": 80,
+                   "weapons": [], "chips": [], "components": [], "fights": [],
+                   "xp_blocked": false}),
+        )
+        .await;
+    }
 }
 
 const KINDS: &str = r#"
