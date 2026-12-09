@@ -629,6 +629,7 @@ mod loadouts {
             leek: LEEK,
             build: build.into(),
             build_name: "starter".into(),
+            evidence: None,
         }
     }
 

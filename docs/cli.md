@@ -11,6 +11,7 @@ the id to confirm.
 | `lw loadout show --leek L --account A` | characteristics, capital, equipment, the worn loadout in lab-loadout's format |
 | `lw loadout apply <build> --leek L --account A` | plan applying a build (official JSON or lab-loadout TOML/JSON) |
 | `lw loadout restat --leek L --account A` | plan a restat (admin potion first; needs an `account` key or a session) |
+| `lw loadout optimize --leek L --account A [--tier spend\|purchases\|restat\|forge] [--dry-run]` | re-optimise the leek with the lab's planner (fights in the types it plays, opponents near its level, its own AI as pilot) and plan what it finds: `loadout.apply` or `leek.capital` with the evidence (Elo ± interval per fight type, validated or not) in the risks; nothing better: a note on its flags (see [Re-optimisation](daily.md#re-optimisation)) |
 | `lw loadout capital --leek L --account A --stat S` | plan spending the leek's unspent capital on one characteristic (`leek/spend-capital`, an `account` key) |
 | `lw ai pull [--account A]… [--folder F] [--rebase]` | plan `git/pull` on the accounts |
 | `lw ai status [--account A]… [--folder F] [--dir D]` | compare the accounts' files with the local tree |
@@ -23,7 +24,7 @@ the id to confirm.
 | `lw git checkout <folder> <branch> --account A` | plan a checkout (session) |
 | `lw git status <folder> --account A` | `git/status` (session) |
 | `lw fights harvest [--account A]… [--dir D] [--limit N]` | add missing finished fights to the corpus, incrementally (a queue in the store keeps what is left for the next run) |
-| `lw daily [--account A]…` | fights left (garden, team, battle royale), tournament / battle royale registrations, leeks flagged for re-optimisation and today's loot |
+| `lw daily [--account A]…` | fights left (garden, team, battle royale), tournament / battle royale registrations, leeks flagged for re-optimisation (with what the last re-optimisation found) and today's loot |
 | `lw garden opponents --account A (--leek L \| --farmer \| --composition C)` | the opponents the garden offers now |
 | `lw garden fight --account A (--leek L \| --farmer \| --composition C) [--count N] [--policy P] [--pacing wait\|fast] [--through-level-ups]` | plan garden fights; each opponent is chosen when its fight starts (`weakest`, `suggested`, `strongest`, `random`, `predictor`, `batch`); `wait` (default) lets each fight be generated before the next and stops when a leek levels up |
 | `lw garden bosses --account A [--leek L]… [--boss B]…` | the best set of leeks per boss and the estimated odds (reads only) |

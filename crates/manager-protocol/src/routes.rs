@@ -26,6 +26,7 @@
 //! | `POST` | `/api/plans/{id}/discard` | → `{}` |
 //! | `GET` | `/api/history?limit=` | `Vec<`[`crate::LogEntry`]`>` |
 //! | `GET` | `/api/accounts/{account}/daily` | [`crate::DailyStatus`] |
+//! | `POST` | `/api/accounts/{account}/leeks/{leek}/optimize` | [`crate::OptimizeRequest`] → [`crate::Optimization`] (fights run on the server: minutes) |
 //! | `GET` | `/api/accounts/{account}/opponents?kind=&id=` | `Vec<`[`crate::Opponent`]`>` (`kind`: `solo` with a leek id, `farmer`, `team` with a composition id) |
 //! | `GET` | `/api/routines` | `Vec<`[`crate::RoutineInfo`]`>` |
 //! | `GET` | `/api/routines/runs?routine=&limit=` | `Vec<`[`crate::RoutineReport`]`>` |
@@ -78,6 +79,11 @@ pub fn summary(name: &str) -> String {
 /// `/api/accounts/{account}/leeks/{leek}`.
 pub fn leek(name: &str, leek: u64) -> String {
     account(name, &format!("/leeks/{leek}"))
+}
+
+/// `/api/accounts/{account}/leeks/{leek}/optimize`.
+pub fn optimize(name: &str, leek: u64) -> String {
+    account(name, &format!("/leeks/{leek}/optimize"))
 }
 
 /// `/api/accounts/{account}/loadouts`.

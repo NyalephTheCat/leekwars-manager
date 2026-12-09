@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::features::garden::{FightTarget, OpponentPolicy, Pacing};
+use crate::features::reopt::Evidence;
 use crate::features::share::FightSource;
 use crate::features::tournament::Entrant;
 use crate::scope::{Credential, Scope};
@@ -32,7 +33,7 @@ pub enum Currency {
 
 /// An account write, as asked by a front-end. Stored in the plan so that confirmation
 /// recomputes exactly the same request (a build file's text is kept, not its path).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action")]
 pub enum Request {
     /// `git/pull` the AI folder on accounts.
@@ -68,6 +69,9 @@ pub enum Request {
         build: String,
         /// The build's name.
         build_name: String,
+        /// Why (a re-optimisation's fights), shown in the plan's risks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Evidence>,
     },
     /// Use a restat potion on a leek (all its capital back; the admin potion first).
     #[serde(rename = "leek.restat")]
@@ -193,6 +197,9 @@ pub enum Request {
         leek: u64,
         /// Characteristic (`life`, `strength`, …).
         stat: String,
+        /// Why (a re-optimisation's fights), shown in the plan's risks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Evidence>,
     },
     /// Register leeks, the farmer or team compositions to the next tournaments.
     #[serde(rename = "tournament.register")]
@@ -541,7 +548,8 @@ pub enum RiskLevel {
 pub struct Risk {
     /// How much it matters.
     pub level: RiskLevel,
-    /// Kind (`spend`, `restat`, `success`, `break`, `session`, `nothing`).
+    /// Kind (`spend`, `restat`, `success`, `break`, `session`, `nothing`, `win`, `fights`;
+    /// re-optimisations: `validated`, `unvalidated`, `elo`, `simulation`, `note`).
     pub kind: String,
     /// In words.
     pub message: String,
@@ -727,6 +735,51 @@ fn odds(p: f64) -> String {
     format!("{:.1} %", p * 100.0)
 }
 
+/// A re-optimisation's evidence: validated or not, then each fight type's Elo gain.
+fn evidence_risks(e: &Evidence, out: &mut Vec<Risk>) {
+    let what = format!("`{}` ({} tier, {})", e.proposal, e.tier, e.planner);
+    out.push(if e.validated {
+        Risk::new(
+            RiskLevel::Info,
+            "validated",
+            format!("{what} validated on fresh seeds: stronger in some fight type, weaker in none"),
+        )
+    } else {
+        Risk::new(
+            RiskLevel::Caution,
+            "unvalidated",
+            format!(
+                "{what} not validated: {}",
+                if e.results.iter().any(|r| r.phase == "validation") {
+                    "the validation did not confirm it"
+                } else {
+                    "screening only"
+                }
+            ),
+        )
+    });
+    for r in &e.results {
+        out.push(Risk::new(RiskLevel::Info, "elo", r.to_string()));
+    }
+    out.push(Risk::new(
+        RiskLevel::Info,
+        "simulation",
+        format!(
+            "{} simulated fights in {} s; opponents: {}",
+            e.fights,
+            e.seconds,
+            if e.pools.is_empty() {
+                "-".to_owned()
+            } else {
+                e.pools.join("; ")
+            }
+        ),
+    ));
+    for n in &e.notes {
+        out.push(Risk::new(RiskLevel::Info, "note", n.clone()));
+    }
+}
+
 /// What to weigh before confirming: costs, forge odds, session use.
 pub(crate) fn risks(request: &Request, draft: &Draft) -> Vec<Risk> {
     let mut out = Vec::new();
@@ -856,6 +909,15 @@ pub(crate) fn risks(request: &Request, draft: &Draft) -> Vec<Risk> {
                 )
             });
         }
+    }
+    if let Request::LoadoutApply {
+        evidence: Some(e), ..
+    }
+    | Request::LeekCapital {
+        evidence: Some(e), ..
+    } = request
+    {
+        evidence_risks(e, &mut out);
     }
     let mut session: Vec<&str> = draft
         .calls

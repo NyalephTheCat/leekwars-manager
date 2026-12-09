@@ -24,6 +24,7 @@ lw accounts                                   # from LEEKWARS_TOKEN_<NAME> and t
 lw leeks --account main
 lw loadout show --leek MyLeek --account main
 lw loadout apply builds/strength.toml --leek MyLeek --account main   # prints a plan
+lw loadout optimize --leek MyLeek --account main --dry-run           # the lab's planner: fights, then a plan
 lw plan confirm 3fa2c1d0                      # recomputed, hash-checked, executed once
 lw ai pull --folder verdant                   # all accounts, one plan
 lw --read-only fights harvest                 # dry run: counts only

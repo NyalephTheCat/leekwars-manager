@@ -19,8 +19,9 @@ mod db;
 mod paths;
 
 pub use config::{
-    AccountConfig, All, ApiConfig, Config, DailyConfig, FightCount, ForgeConfig, KeepFor, KeyScope,
-    Portion, PreApproval, Routine, RoutineStep, WorkspaceConfig,
+    AccountConfig, All, ApiConfig, Config, DailyConfig, EngineMode, FightCount, ForgeConfig,
+    KeepFor, KeyScope, OptimizeConfig, OptimizeTier, PoolSource, Portion, PreApproval, Routine,
+    RoutineStep, WorkspaceConfig,
 };
 pub use db::{
     AccountRow, DeployRow, LogEntry, LootRow, PlanRow, PlanState, QueuedFight, ReoptFlag,

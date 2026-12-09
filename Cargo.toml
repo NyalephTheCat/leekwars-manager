@@ -23,10 +23,14 @@ leekwars-api = { git = "https://github.com/NyalephTheCat/leekwars-core", tag = "
 leekwars-data = { git = "https://github.com/NyalephTheCat/leekwars-core", tag = "v0.1.2", version = "0.1.2" }
 leekwars-fightlog = { git = "https://github.com/NyalephTheCat/leekwars-core", tag = "v0.1.2", version = "0.1.2" }
 
-# leekwars-lab (feature `lab`): loadout model and rules. Pulls the generator (v0.2.0) and the
-# ledger's PostgreSQL client in transitively; see M-003.
-# Pinned by commit until leekwars-lab has a tag (M-004).
-lab-loadout = { git = "https://github.com/NyalephTheCat/leekwars-lab", tag = "v0.1.0", version = "0.1.0" }
+# leekwars-lab (feature `lab`): loadout model and rules, and the per-leek re-optimisation
+# (v0.2.0, M-031). Pulls the generator and the ledger's PostgreSQL client in; see M-003.
+lab-arena = { git = "https://github.com/NyalephTheCat/leekwars-lab", tag = "v0.2.0", version = "0.1.0" }
+lab-ledger = { git = "https://github.com/NyalephTheCat/leekwars-lab", tag = "v0.2.0", version = "0.1.0" }
+lab-loadout = { git = "https://github.com/NyalephTheCat/leekwars-lab", tag = "v0.2.0", version = "0.1.0" }
+# The generator at the version lab v0.2.0 depends on (the fights of the re-optimisation).
+leekwars-batch = { git = "https://github.com/NyalephTheCat/leekwars-generator", tag = "v0.2.1", version = "0.1.0" }
+leekwars-engine = { git = "https://github.com/NyalephTheCat/leekwars-generator", tag = "v0.2.1", version = "0.1.0" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

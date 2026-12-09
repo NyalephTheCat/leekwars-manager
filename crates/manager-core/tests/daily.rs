@@ -1149,6 +1149,7 @@ async fn unspent_capital_goes_to_a_characteristic() {
             account: "alpha".into(),
             leek: LEEK,
             stat: "life".into(),
+            evidence: None,
         })
         .await
         .unwrap();
@@ -1165,6 +1166,7 @@ async fn unspent_capital_goes_to_a_characteristic() {
                 account: "alpha".into(),
                 leek: LEEK,
                 stat: "charisma".into(),
+                evidence: None,
             })
             .await,
         Err(Error::Refused(_))

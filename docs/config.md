@@ -20,6 +20,22 @@ ai_folder = "verdant"                   # its folder (git clone) on the accounts
 [forge]
 max_break_percent = 2                   # alterations above this break probability are refused
 
+[optimize]                              # per-leek re-optimisation (lw loadout optimize, loadout.optimize)
+screening_pairs = 24                    # observations per candidate and fight type
+validation_pairs = 200                  # at most, on fresh seeds; 0: screening only (never "validated")
+allow_purchases = false                 # tiers the routine may propose: spend is always on
+# habs_cap = 200000                     # habs a purchase proposal may cost
+allow_restat = false
+allow_forge = false
+timeout = 900                           # seconds per leek
+threads = 0                             # fight workers (0: every CPU)
+mode = "jit"                            # interpreter | jit | plugin
+pools = "auto"                          # opponents: auto (lab ledger, else suite files) | ledger | corpus | none
+# ledger = "host=/path port=5433 user=postgres dbname=leekwars"   # default: $LEEKWARS_LAB_DB, else the user-level cluster
+# suites_dir = "/path/to/leekwars-private/suites"                 # default: $LEEKWARS_PRIVATE/suites, else from fights_dir
+level_gap = 10                          # opponents within this many levels (widened when too few)
+max_opponents = 40                      # per fight type
+
 [accounts.main]
 session = true                          # opt in to session-only actions
 login = "MyLogin"                       # login name for `lw session login` (not a secret)

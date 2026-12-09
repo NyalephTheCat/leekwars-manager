@@ -56,8 +56,9 @@ $ lw garden opponents --account main --leek MyLeek
 and today's loot:
 
 ```console
-             re-optimise MyLeek           level 120 → 121 (lw routine: loadout.optimize)
-             re-optimise MyLeek           new item weapon_magnum (lw routine: loadout.optimize)
+             re-optimise MyLeek           level 120 → 121 (lw loadout optimize --account main --leek 11)
+             re-optimise MyLeek           new item weapon_magnum (lw loadout optimize --account main --leek 11)
+                         examined: no change beats the worn build; 3840 fights in 95 s; …
              loot today: weapon_magnum +1 · flower +6
              of which fight drops: flower +6
 ```
@@ -220,19 +221,93 @@ The outcome (and `lw plan confirm`) prints the loot and the unlocks; a routine's
 them up with the level-ups; `lw daily` and the web app show today's loot and the flags.
 
 `loadout.optimize` (a routine step: `accounts`, `leeks`) re-optimises the flagged leeks with
-the lab's per-leek planner, installed through the `LeekOptimizer` hook
-(`ManagerBuilder::optimizer`): it gets the leek (`leek/get-private`), the reasons and the
-inventory in lab-loadout's format, and returns a build (applied as a `loadout.apply` plan,
-which clears the flags once it runs) or none (the build stays: the flags are cleared). **The
-planner is not wired in yet**: the step reports "planner not available yet" (refused, not a
-failure) and keeps the flags.
+the lab's per-leek planner (`lab-loadout::reoptimize`, feature `lab`; `lw` and `lw serve`
+install it, `ManagerBuilder::lab_optimizer`); `lw loadout optimize` and the web app's
+"Optimise" button do it for one leek, flagged or not. See [Re-optimisation](#re-optimisation).
 
 ```toml
 steps = [
     { action = "garden.fight", accounts = ["*"], behavior = "equalize", team = true },
-    { action = "leek.capital", accounts = ["*"], stat = "life" },
     { action = "loadout.optimize", accounts = ["*"] },
 ]
+```
+
+(`loadout.optimize` decides where the new capital goes from fights; a `leek.capital` step
+before it would spend it on a fixed characteristic first.)
+
+## Re-optimisation
+
+```sh
+lw loadout optimize --account main --leek MyLeek              # a plan to confirm
+lw loadout optimize --account main --leek MyLeek --dry-run    # the plan, not stored
+lw loadout optimize --account main --leek MyLeek --tier restat
+```
+
+**What the planner gets** (`ReoptContext`, read from the account):
+
+- the leek as worn (`leek/get-private`: its build is imported with the capital inferred,
+  the new capital unspent), the account's **free stock** (`farmer/get-from-token`: every
+  inventory list, potions included), habs and crystals, and its **other leeks as worn**
+  (their items are not free);
+- the **fight types it plays**: solo always; farmer when the account has several leeks and
+  farmer fights (`garden/get`), its side being the account's leeks; team for each composition
+  of the farmer's team that holds it (`team/get/<team>`), its side being the composition
+  (team mates of other farmers from `leek/get`). Every type weighs the same;
+- the **pilot**: the AI the leek runs, every file of its folder read from the account
+  (`ai/get-farmer-tree`, `ai/read-many`), else the local `[workspace] ai_dir` when the AI is
+  in `ai_folder`. The pilot drives both sides of every fight (the lab's model);
+- the **opponents** near its level: the suites of the lab's ledger (the user-level PostgreSQL
+  cluster, `$LEEKWARS_LAB_DB` or `[optimize] ledger`; the manager never starts it), else the
+  suite files of the private corpus (`[optimize] suites_dir`, by default `suites/` of
+  `$LEEKWARS_PRIVATE` or two levels above `[workspace] fights_dir`) resolved locally. Solo: the
+  builds within `level_gap` levels (the window doubles until there are 8), nearest first, at
+  most `max_opponents`; farmer and team: the suites' real compositions whose mean level is
+  near the side's, else sides made of near-level builds (said in a note). Without any pool
+  the candidates are screened against the leek's own build and the account's leeks only,
+  never validated, with a note saying why.
+
+**What it does**: `reoptimize_leek` lists the candidates of the tier (default `spend`: the
+unspent capital on each characteristic, with the worn items or with weapons and chips
+re-picked among the owned free ones; `purchases`, `restat` and `forge` add costlier ones),
+plays each against the worn build in every fight type (`screening_pairs`), then the best of
+each tier again on fresh seeds (`validation_pairs`, a sequential test). The recommended
+proposal is the best **validated** one of the cheapest tier (stronger in some type, weaker in
+none). Fights run on this machine (`mode`, `threads`) and are cancelled after `timeout`
+seconds (the step then reports it and keeps the flags).
+
+**What becomes of it**:
+
+| Answer | Plan | Flags |
+|---|---|---|
+| only the unspent capital moves, to one characteristic | `leek.capital` with the evidence | cleared when it executes |
+| a build (items re-picked, a restat) | `loadout.apply` (the build in lab-loadout TOML) with the evidence | cleared when it executes |
+| purchases first, or a forge plan | none: the step is refused with what to buy (`lw market buy`, `lw forge`) | kept |
+| nothing beats the worn build | none | kept, with a note (`examined: …`) |
+
+The **evidence** (`Request::{LoadoutApply, LeekCapital}::evidence`) is shown in the plan's
+risks: `validated` (info) or `unvalidated` (caution: screening only, or a validation that did
+not confirm it), then one `elo` line per fight type (`solo: +42 Elo [+12, +72] over 64 pairs
+(validation, stronger)`), the number of simulated fights, their time and the opponents'
+origin. A routine does not play a leek again while every open flag carries a note; a new
+level-up (it widens the flag and removes its note) or a new unlock does. `lw daily` and the web
+app show the notes.
+
+```toml
+[optimize]
+screening_pairs = 24       # observations per candidate and fight type
+validation_pairs = 200     # at most, per fight type, on fresh seeds; 0: screening only
+allow_purchases = false    # tiers the routine may propose (`--tier` overrides them)
+habs_cap = 200000          # at most this many habs for a purchase proposal
+allow_restat = false
+allow_forge = false
+timeout = 900              # seconds per leek
+threads = 0                # fight workers (0: every CPU)
+mode = "jit"               # interpreter | jit | plugin (native plugins in the lab's cache)
+pools = "auto"             # auto (ledger, else suite files) | ledger | corpus | none
+# ledger = "host=… dbname=leekwars"
+# suites_dir = "/path/to/leekwars-private/suites"
+level_gap = 10
+max_opponents = 40
 ```
 
 ## Fight packs

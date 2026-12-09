@@ -113,6 +113,9 @@ CREATE TABLE account_loot (
 );
 CREATE INDEX account_loot_at ON account_loot(account, at);
 "#,
+    r#"
+ALTER TABLE leek_needs_reopt ADD COLUMN note TEXT;
+"#,
 ];
 
 /// Lifecycle of a plan.
@@ -328,6 +331,10 @@ pub struct ReoptFlag {
     pub at: i64,
     /// When it was cleared (the build re-optimised), if it was.
     pub cleared_at: Option<i64>,
+    /// What the last re-optimisation found while the flag stays open (no improvement…);
+    /// raising the flag again (a new level-up) removes it.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// An item an account gained (or lost) over a run or a fight.
@@ -795,7 +802,8 @@ impl Store {
         if f.from_level.is_some() || f.to_level.is_some() {
             let n = self.conn.execute(
                 "UPDATE leek_needs_reopt SET to_level = MAX(COALESCE(to_level, 0), ?3),
-                     reason = 'level ' || from_level || ' → ' || MAX(COALESCE(to_level, 0), ?3)
+                     reason = 'level ' || from_level || ' → ' || MAX(COALESCE(to_level, 0), ?3),
+                     note = NULL
                  WHERE account = ?1 AND leek = ?2 AND cleared_at IS NULL
                    AND from_level IS NOT NULL",
                 params![f.account, f.leek as i64, f.to_level],
@@ -837,7 +845,8 @@ impl Store {
     /// The open re-optimisation flags (of one account, or all), oldest first.
     pub fn reopt_flags(&self, account: Option<&str>) -> Result<Vec<ReoptFlag>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, account, leek, leek_name, reason, from_level, to_level, at, cleared_at
+            "SELECT seq, account, leek, leek_name, reason, from_level, to_level, at, cleared_at,
+                    note
              FROM leek_needs_reopt WHERE cleared_at IS NULL AND (?1 IS NULL OR account = ?1)
              ORDER BY seq",
         )?;
@@ -852,6 +861,7 @@ impl Store {
                 to_level: r.get(6)?,
                 at: r.get(7)?,
                 cleared_at: r.get(8)?,
+                note: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -863,6 +873,16 @@ impl Store {
             "UPDATE leek_needs_reopt SET cleared_at = ?3
              WHERE account = ?1 AND leek = ?2 AND cleared_at IS NULL",
             params![account, leek as i64, at],
+        )?)
+    }
+
+    /// Notes on a leek's open re-optimisation flags what the last re-optimisation found (the
+    /// flags stay open). Returns how many were open.
+    pub fn note_reopt(&self, account: &str, leek: u64, note: &str) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "UPDATE leek_needs_reopt SET note = ?3
+             WHERE account = ?1 AND leek = ?2 AND cleared_at IS NULL",
+            params![account, leek as i64, note],
         )?)
     }
 
@@ -1064,6 +1084,7 @@ mod tests {
             to_level: Some(to),
             at,
             cleared_at: None,
+            note: None,
         };
         assert!(s.flag_reopt(&level(11, 1)).unwrap());
         // A second level-up widens the open flag.
@@ -1072,6 +1093,14 @@ mod tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].to_level, Some(12));
         assert_eq!(open[0].reason, "level 10 → 12");
+        // A note stays on the open flag until a new level-up widens it.
+        assert_eq!(s.note_reopt("a", 7, "no improvement").unwrap(), 1);
+        assert_eq!(
+            s.reopt_flags(None).unwrap()[0].note.as_deref(),
+            Some("no improvement")
+        );
+        assert!(s.flag_reopt(&level(12, 2)).unwrap());
+        assert_eq!(s.reopt_flags(None).unwrap()[0].note, None);
         let item = ReoptFlag {
             reason: "new item magnum".into(),
             from_level: None,

@@ -12,6 +12,8 @@ pub mod leeks;
 pub mod loadout;
 pub mod loot;
 pub mod market;
+#[cfg(feature = "lab")]
+pub mod optimize;
 pub mod reopt;
 pub mod session;
 pub mod share;
@@ -39,6 +41,7 @@ pub(crate) async fn draft(m: &Manager, request: &Request) -> Result<Draft> {
             leek,
             build,
             build_name,
+            ..
         } => loadout::apply_draft(m, account, *leek, build, build_name).await,
         Request::Restat { account, leek } => loadout::restat_draft(m, account, *leek).await,
         Request::MarketBuy {
@@ -106,6 +109,7 @@ pub(crate) async fn draft(m: &Manager, request: &Request) -> Result<Draft> {
             account,
             leek,
             stat,
+            ..
         } => loadout::capital_draft(m, account, *leek, stat).await,
         Request::TournamentRegister { account, entrants } => {
             tournament::tournament_draft(m, account, entrants, true).await

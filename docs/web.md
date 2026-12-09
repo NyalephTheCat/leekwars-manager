@@ -109,7 +109,10 @@ and refuses logins.
   presses) runs it: pre-approved plans run, the others wait on the Plans page; the reports of
   recent runs (with their level-ups, loot and unlocks).
 - **Garden & tournaments**: on each account card (opened on demand: it reads every leek) the
-  leeks flagged for re-optimisation, today's loot, then the
+  leeks flagged for re-optimisation (with what the last re-optimisation found) and an
+  "Optimise" button each (`POST /api/accounts/{account}/leeks/{leek}/optimize`: the lab's
+  planner runs on the server, minutes, then its plan opens in the overlay with the evidence in
+  its risks, or why there is none), today's loot, then the
   fights left, the farmer's, leeks' and compositions' registrations with a plan button each,
   farmer and team fight plans (count, opponent policy, pacing), a fight pack plan ("Buy a
   fight pack…", habs), "register everything"; on the leek page, the leek's tournament and

@@ -399,6 +399,9 @@ pub struct ReoptLine {
     pub reason: String,
     /// Since when (Unix seconds).
     pub at: i64,
+    /// What the last re-optimisation found (the flag stays open), if it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// `garden/get`, as far as the manager reads it.
@@ -630,6 +633,7 @@ impl Manager {
                 leek_name: f.leek_name,
                 reason: f.reason,
                 at: f.at,
+                note: f.note,
             })
             .collect();
         Ok(DailyStatus {

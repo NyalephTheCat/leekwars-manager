@@ -5,8 +5,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use manager_protocol::{
-    ApiError, DailyStatus, Entrant, FightTarget, LootLine, Opponent, OpponentPolicy, Pacing,
-    Request, RoutineInfo, RoutineReport, RunOptions, routes,
+    ApiError, DailyStatus, Entrant, FightTarget, LootLine, Opponent, OpponentPolicy, Optimization,
+    OptimizeRequest, Pacing, Request, RoutineInfo, RoutineReport, RunOptions, routes,
 };
 
 use crate::api::Api;
@@ -25,6 +25,16 @@ impl Api {
         target: &FightTarget,
     ) -> Result<Vec<Opponent>, ApiError> {
         self.get(&routes::opponents(account, target)).await
+    }
+
+    /// Re-optimises a leek (fights on the server: minutes) and plans what it finds.
+    pub async fn optimize(
+        self,
+        account: &str,
+        leek: u64,
+        request: &OptimizeRequest,
+    ) -> Result<Optimization, ApiError> {
+        self.post(&routes::optimize(account, leek), request).await
     }
 
     /// The routines of the config.
@@ -200,6 +210,7 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
     let all_account = account.clone();
     let farmer_account = account.clone();
     let reopt = d.reopt.clone();
+    let reopt_account = account.clone();
     let loot_today = d.loot_today.clone();
     let drops_today = d.drops_today.clone();
     view! {
@@ -207,11 +218,34 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
         {(!reopt.is_empty())
             .then(|| {
                 view! {
-                    <p>"To re-optimise (a "<code>"loadout.optimize"</code>" step does it):"</p>
+                    <p>
+                        "To re-optimise (a "<code>"loadout.optimize"</code>
+                        " step does it; \"Optimise\" runs the lab's planner now: minutes):"
+                    </p>
                     <ul>
                         {reopt
                             .into_iter()
-                            .map(|f| view! { <li>{format!("{}: {}", f.leek_name, f.reason)}</li> })
+                            .map(|f| {
+                                let account = reopt_account.clone();
+                                let leek = f.leek;
+                                view! {
+                                    <li>
+                                        {format!("{}: {}", f.leek_name, f.reason)}
+                                        {f
+                                            .note
+                                            .map(|n| {
+                                                view! { <span class="muted">{format!(" · {n}")}</span> }
+                                            })}
+                                        " "
+                                        <button
+                                            title="Fights in the types it plays against opponents near its level, then a plan to confirm"
+                                            on:click=move |_| ctx.optimise(account.clone(), leek)
+                                        >
+                                            "Optimise"
+                                        </button>
+                                    </li>
+                                }
+                            })
                             .collect_view()}
                     </ul>
                 }

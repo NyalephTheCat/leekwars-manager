@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::features::boss::{BossChoice, DEFAULT_MIN_WIN};
 use crate::features::garden::{FightTarget, OpponentPolicy, Pacing, fights_started};
 use crate::features::loot::{LootLine, Unlock};
-use crate::features::reopt::{PLANNER_MISSING, ReoptContext};
+use crate::features::reopt::{self, PLANNER_MISSING, ProposedChange};
 use crate::features::tournament::{BR_MIN_LEVEL, Entrant};
 use crate::manager::Manager;
 use crate::plan::Request;
@@ -1122,6 +1122,16 @@ impl Run<'_> {
             .sum()
     }
 
+    /// The plan an item made earlier today that still waits for confirmation.
+    fn pending_today(&self, item: &str) -> Option<String> {
+        if self.options.dry_run || self.options.force {
+            return None;
+        }
+        let id = self.today.pending.get(item)?;
+        let plan = self.m.plan_by_id(id).ok()?;
+        (plan.state == PlanState::Pending && self.m.now() <= plan.expires_at).then_some(plan.id)
+    }
+
     /// Plans a request and runs it if a pre-approval covers it (unless dry or unattended
     /// without one); the item's report.
     async fn request(&self, mut r: ItemReport, request: Request) -> Result<ItemReport> {
@@ -1884,20 +1894,17 @@ impl Run<'_> {
     ) -> Result<()> {
         let all = step.leeks.is_empty() || step.leeks.iter().any(|l| l == "*");
         for account in self.accounts(step)? {
-            let mut by_leek: BTreeMap<u64, (String, Vec<String>)> = BTreeMap::new();
-            for f in self.m.reopt_flags(Some(&account))? {
-                if all
-                    || step
-                        .leeks
-                        .iter()
-                        .any(|k| *k == f.leek.to_string() || k.eq_ignore_ascii_case(&f.leek_name))
-                {
-                    let e = by_leek
-                        .entry(f.leek)
-                        .or_insert_with(|| (f.leek_name.clone(), Vec::new()));
-                    e.1.push(f.reason);
-                }
-            }
+            let flags: Vec<_> =
+                self.m
+                    .reopt_flags(Some(&account))?
+                    .into_iter()
+                    .filter(|f| {
+                        all || step.leeks.iter().any(|k| {
+                            *k == f.leek.to_string() || k.eq_ignore_ascii_case(&f.leek_name)
+                        })
+                    })
+                    .collect();
+            let by_leek = reopt::flagged(&flags);
             if by_leek.is_empty() {
                 let mut r = self.item(
                     format!("{index}:{account}"),
@@ -1908,74 +1915,87 @@ impl Run<'_> {
                 items.push(r);
                 continue;
             }
-            for (leek, (name, reasons)) in by_leek {
+            for (leek, (name, reasons, examined)) in by_leek {
                 let mut r = self.item(
                     format!("{index}:{account}:{leek}"),
                     Some(&account),
                     format!("re-optimise {name} ({})", reasons.join(", ")),
                 );
-                let Some(optimizer) = self.m.optimizer() else {
+                if self.m.optimizer().is_none() {
                     r.state = ItemState::Refused;
                     r.message = Some(PLANNER_MISSING.into());
                     self.record(&r)?;
                     items.push(r);
                     continue;
-                };
-                let ctx = async {
-                    let client = self.m.reader(&account).await?;
-                    let private: serde_json::Value = client
-                        .get(
-                            &format!("leek/get-private/{leek}"),
-                            leekwars_api::CachePolicy::Bypass,
-                        )
+                }
+                if examined && !self.options.force {
+                    let note = flags
+                        .iter()
+                        .rev()
+                        .find(|f| f.leek == leek)
+                        .and_then(|f| f.note.clone())
+                        .unwrap_or_default();
+                    r.message = Some(format!(
+                        "already {note} (the flag stays until a new level-up or item;                          `lw loadout optimize` runs it again)"
+                    ));
+                    items.push(r);
+                    continue;
+                }
+                if let Some(pending) = self.pending_today(&r.item) {
+                    r.state = ItemState::Pending;
+                    r.plan_id = Some(pending);
+                    r.message =
+                        Some("planned earlier today, still waiting for confirmation".into());
+                    items.push(r);
+                    continue;
+                }
+                let answer = async {
+                    let ctx = self
+                        .m
+                        .reopt_context(&account, leek, reasons.clone(), None)
                         .await?;
-                    let inventory = self.m.inventory(&account, false).await?.to_lab_json();
-                    Ok::<_, Error>(ReoptContext {
-                        account: account.clone(),
-                        leek,
-                        leek_name: name.clone(),
-                        reasons: reasons.clone(),
-                        leek_private: private,
-                        inventory,
-                    })
+                    self.m.run_optimizer(ctx).await
                 }
                 .await;
-                let ctx = match ctx {
-                    Ok(c) => c,
+                let answer = match answer {
+                    Ok(a) => a,
                     Err(e) => {
-                        r.state = ItemState::Error;
+                        r.state = if refusal(&e) {
+                            ItemState::Refused
+                        } else {
+                            ItemState::Error
+                        };
                         r.message = Some(e.to_string());
+                        self.record(&r)?;
                         items.push(r);
                         continue;
                     }
                 };
-                match optimizer.reoptimize(&ctx) {
-                    Err(e) => {
-                        r.state = ItemState::Error;
-                        r.message = Some(format!("planner `{}`: {e}", optimizer.name()));
+                match (answer.request(&account, leek), &answer.change) {
+                    // Applying it clears the flags (`Manager::after_execution`).
+                    (Some(request), _) => {
+                        let mut report = self.request(r, request).await?;
+                        let summary = answer.summary();
+                        report.message = Some(match report.message.take() {
+                            Some(m) => format!("{summary} · {m}"),
+                            None => summary,
+                        });
+                        items.push(report);
+                    }
+                    (None, Some(ProposedChange::Manual { .. })) => {
+                        r.state = ItemState::Refused;
+                        r.message = Some(answer.summary());
                         self.record(&r)?;
                         items.push(r);
                     }
-                    Ok(None) => {
-                        r.message = Some(format!(
-                            "planner `{}`: the current build stays the best",
-                            optimizer.name()
-                        ));
+                    (None, _) => {
+                        let note = format!("examined: {}", answer.summary());
                         if !self.options.dry_run {
-                            self.m.clear_reopt(&account, leek)?;
+                            self.m.note_reopt(&account, leek, &note)?;
                         }
+                        r.message = Some(note);
                         self.record(&r)?;
                         items.push(r);
-                    }
-                    Ok(Some(build)) => {
-                        let request = Request::LoadoutApply {
-                            account: account.clone(),
-                            leek,
-                            build: build.build,
-                            build_name: build.build_name,
-                        };
-                        // Applying the build clears the flag (`Manager::after_execution`).
-                        items.push(self.request(r, request).await?);
                     }
                 }
             }
@@ -2032,6 +2052,7 @@ impl Run<'_> {
                     account: account.clone(),
                     leek: leek.id,
                     stat: stat.clone(),
+                    evidence: None,
                 };
                 items.push(self.request(r, request).await?);
             }

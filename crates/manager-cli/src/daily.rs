@@ -258,9 +258,12 @@ fn print_status(s: &DailyStatus) {
     }
     for f in &s.reopt {
         println!(
-            "             re-optimise {:<16} {} (lw routine: loadout.optimize)",
-            f.leek_name, f.reason
+            "             re-optimise {:<16} {} (lw loadout optimize --account {} --leek {})",
+            f.leek_name, f.reason, s.account, f.leek
         );
+        if let Some(note) = &f.note {
+            println!("                         {note}");
+        }
     }
     if !s.loot_today.is_empty() {
         println!("             loot today: {}", loot_text(&s.loot_today));

@@ -696,8 +696,51 @@ pub enum Currency {
     Crystals,
 }
 
+/// A re-optimisation proposal's result in one fight type.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TypeEvidence {
+    /// The fight type (`solo`, `farmer`, `team`).
+    pub kind: String,
+    /// `screening` or `validation` (fresh seeds).
+    pub phase: String,
+    /// Elo gain against the worn build.
+    pub elo: f64,
+    /// Lower end of its 95 % interval.
+    pub low: f64,
+    /// Upper end.
+    pub high: f64,
+    /// Observations.
+    pub pairs: u64,
+    /// The sequential test's verdict, when it decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+}
+
+/// Why a re-optimisation proposes a change: the simulated fights behind it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// The planner.
+    pub planner: String,
+    /// The proposal (`spend:life`, `restat:magic`…).
+    pub proposal: String,
+    /// Its tier (`spend`, `purchases`, `restat`, `forge`).
+    pub tier: String,
+    /// Validated on fresh seeds: stronger in some fight type, weaker in none.
+    pub validated: bool,
+    /// Results by fight type.
+    pub results: Vec<TypeEvidence>,
+    /// Fights played for the whole answer.
+    pub fights: u64,
+    /// Seconds it took.
+    pub seconds: u64,
+    /// Where the opponents came from.
+    pub pools: Vec<String>,
+    /// Things to know.
+    pub notes: Vec<String>,
+}
+
 /// An account write, as a front-end asks for it. Planning it gives a [`Plan`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action")]
 pub enum Request {
     /// `git/pull` the AI folder on accounts.
@@ -732,6 +775,9 @@ pub enum Request {
         build: String,
         /// The build's name.
         build_name: String,
+        /// Why (a re-optimisation's fights), shown in the plan's risks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Evidence>,
     },
     /// Use a restat potion on a leek.
     #[serde(rename = "leek.restat")]
@@ -838,6 +884,9 @@ pub enum Request {
         leek: u64,
         /// Characteristic (`life`, `strength`, …).
         stat: String,
+        /// Why (a re-optimisation's fights), shown in the plan's risks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<Evidence>,
     },
     /// Register to the next tournaments.
     #[serde(rename = "tournament.register")]
@@ -1015,6 +1064,84 @@ pub struct Submitted {
     pub plan: Plan,
     /// What it did, if it ran under a pre-approval.
     pub outcome: Option<Outcome>,
+}
+
+/// One proposal a re-optimisation played.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProposalLine {
+    /// What it is.
+    pub label: String,
+    /// Its tier.
+    pub tier: String,
+    /// Weighted Elo gain of its latest results.
+    pub score: f64,
+    /// Whether it was validated.
+    pub validated: bool,
+}
+
+/// A change a re-optimisation proposes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProposedChange {
+    /// A build to apply (`loadout.apply`).
+    Build {
+        /// Its name.
+        build_name: String,
+        /// The build file's text.
+        build: String,
+    },
+    /// Only the unspent capital, on one characteristic (`leek.capital`).
+    Capital {
+        /// The characteristic.
+        stat: String,
+    },
+    /// Something to do by hand (purchases first, a forge plan).
+    Manual {
+        /// What to do.
+        what: String,
+    },
+}
+
+/// A re-optimisation's answer for one leek.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reoptimized {
+    /// The change to make; `None` when nothing beats the worn build.
+    pub change: Option<ProposedChange>,
+    /// The fights behind the answer.
+    pub evidence: Evidence,
+    /// Every proposal played.
+    #[serde(default)]
+    pub proposals: Vec<ProposalLine>,
+}
+
+/// What re-optimising one leek did (`POST /api/accounts/{account}/leeks/{leek}/optimize`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Optimization {
+    /// Account.
+    pub account: String,
+    /// Leek id.
+    pub leek: u64,
+    /// Leek name.
+    pub leek_name: String,
+    /// The open flags' reasons.
+    pub reasons: Vec<String>,
+    /// The planner's answer.
+    pub answer: Reoptimized,
+    /// The plan made of it, if any.
+    pub submitted: Option<Submitted>,
+    /// What became of it, in words.
+    pub message: String,
+}
+
+/// Options of a re-optimisation asked from a front-end.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizeRequest {
+    /// Highest tier (`spend`, `purchases`, `restat`, `forge`); default: the config's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// Show the plan without storing it.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 /// An entry of the local log.

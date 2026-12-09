@@ -157,6 +157,23 @@ enum LoadoutCmd {
         #[arg(long)]
         account: String,
     },
+    /// Re-optimise a leek with the lab's planner (fights in the types it plays, against
+    /// opponents near its level) and plan what it finds: a build, or the unspent capital.
+    Optimize {
+        /// Leek id or name.
+        #[arg(long)]
+        leek: String,
+        /// Account.
+        #[arg(long)]
+        account: String,
+        /// Highest tier of changes: spend (new capital and owned items, the default),
+        /// purchases, restat, forge (default: `[optimize] allow_*`).
+        #[arg(long)]
+        tier: Option<manager_core::OptimizeTier>,
+        /// Show the plan without storing it (it cannot be confirmed).
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Plan spending a leek's unspent capital on one characteristic.
     Capital {
         /// Leek id or name.
@@ -495,6 +512,59 @@ fn print_submitted(out: &Out, s: &Submitted) -> Result<()> {
     })
 }
 
+fn print_optimization(out: &Out, o: &manager_core::Optimization) -> Result<()> {
+    out.print(o, |o| {
+        let e = &o.answer.evidence;
+        println!(
+            "{} ({}) · {}",
+            o.leek_name,
+            o.leek,
+            if o.reasons.is_empty() {
+                "not flagged".to_owned()
+            } else {
+                format!("flagged: {}", o.reasons.join(", "))
+            }
+        );
+        println!("{} · {} fights in {} s", e.planner, e.fights, e.seconds);
+        for p in &e.pools {
+            println!("  opponents · {p}");
+        }
+        for p in &o.answer.proposals {
+            println!(
+                "  {:<9} {:<28} {:+7.1} Elo{}",
+                p.tier,
+                p.label,
+                p.score,
+                if p.validated { " · validated" } else { "" }
+            );
+        }
+        for r in &e.results {
+            println!("  {r}");
+        }
+        for n in &e.notes {
+            println!("note: {n}");
+        }
+        match &o.submitted {
+            Some(s) => {
+                println!();
+                print_plan(&s.plan);
+                match (&s.outcome, s.plan.saved, s.plan.calls.is_empty()) {
+                    (Some(outcome), _, _) => print_outcome(outcome),
+                    (None, _, true) => {}
+                    (None, true, false) => println!(
+                        "confirm within 15 minutes: lw plan confirm {} (or discard it)",
+                        s.plan.id
+                    ),
+                    (None, false, false) => {
+                        println!("dry run: not saved, cannot be confirmed")
+                    }
+                }
+            }
+            None => println!("{}", o.message),
+        }
+    })
+}
+
 fn targets(m: &Manager, accounts: &Accounts) -> Vec<String> {
     if accounts.accounts.is_empty() {
         m.account_names()
@@ -601,7 +671,10 @@ async fn run(cli: Cli) -> Result<()> {
         Some(home) => Paths::under(home),
         None => Paths::for_user()?,
     };
-    let m = Manager::builder(paths).read_only(cli.read_only).build()?;
+    let builder = Manager::builder(paths).read_only(cli.read_only);
+    #[cfg(feature = "lab")]
+    let builder = builder.lab_optimizer();
+    let m = builder.build()?;
     let out = Out { json: cli.json };
     if let Command::Serve {
         port,
@@ -736,9 +809,21 @@ async fn run(cli: Cli) -> Result<()> {
                     leek,
                     build: text,
                     build_name: name,
+                    evidence: None,
                 },
             )
             .await?;
+        }
+        Command::Loadout(LoadoutCmd::Optimize {
+            leek,
+            account,
+            tier,
+            dry_run,
+        }) => {
+            let leek = leek_id(&m, &account, &leek).await?;
+            eprintln!("re-optimising (fights run locally; this can take minutes)…");
+            let o = m.optimize_leek(&account, leek, tier, dry_run).await?;
+            print_optimization(&out, &o)?;
         }
         Command::Loadout(LoadoutCmd::Restat { leek, account }) => {
             let leek = leek_id(&m, &account, &leek).await?;
@@ -757,6 +842,7 @@ async fn run(cli: Cli) -> Result<()> {
                     account,
                     leek,
                     stat,
+                    evidence: None,
                 },
             )
             .await?;

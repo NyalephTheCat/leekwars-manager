@@ -30,7 +30,12 @@ struct App {
 impl App {
     async fn new(extra: &str) -> App {
         let e = env(extra).await;
-        let manager = Arc::new(e.reopen(extra, false));
+        let manager = e.reopen(extra, false);
+        App::over(e, manager).await
+    }
+
+    async fn over(e: Env, manager: manager_core::Manager) -> App {
+        let manager = Arc::new(manager);
         let server = Server::bind(
             manager,
             ServeOptions {
@@ -219,4 +224,91 @@ async fn routines_list_preview_and_run() {
         .send(a.post(&proto::routes::routine_run("nope"), json!({})))
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// A planner proposing the unspent capital on life, with its evidence.
+#[derive(Debug)]
+struct OnLife;
+
+impl manager_core::LeekOptimizer for OnLife {
+    fn name(&self) -> &str {
+        "on-life"
+    }
+    fn reoptimize(
+        &self,
+        _ctx: &manager_core::ReoptContext,
+        _game: &leekwars_data::GameData,
+    ) -> Result<manager_core::Reoptimized, String> {
+        Ok(manager_core::Reoptimized {
+            change: Some(manager_core::ProposedChange::Capital {
+                stat: "life".into(),
+            }),
+            evidence: manager_core::Evidence {
+                planner: "on-life".into(),
+                proposal: "spend:life".into(),
+                tier: "spend".into(),
+                validated: true,
+                results: vec![manager_core::TypeEvidence {
+                    kind: "solo".into(),
+                    phase: "validation".into(),
+                    elo: 30.0,
+                    low: 5.0,
+                    high: 55.0,
+                    pairs: 100,
+                    verdict: Some("stronger".into()),
+                }],
+                fights: 400,
+                seconds: 2,
+                ..manager_core::Evidence::default()
+            },
+            proposals: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn optimising_a_leek_gives_a_plan_with_its_evidence() {
+    // Without a planner: refused, with the reason.
+    let a = App::new("").await;
+    let (status, body) = a
+        .send(a.post(&proto::routes::optimize("alpha", LEEK), json!({})))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("no planner"));
+    // With one: the plan (a dry run here), its evidence in the risks.
+    let e = env("").await;
+    let manager = manager_core::Manager::builder(manager_core::Paths::under(e.dir.path()))
+        .config(config(&e.server, ""))
+        .environment(false)
+        .token("alpha", manager_core::Token::new("key-alpha"))
+        .optimizer(Arc::new(OnLife))
+        .build()
+        .unwrap();
+    let a = App::over(e, manager).await;
+    let (status, body) = a
+        .send(a.post(
+            &proto::routes::optimize("alpha", LEEK),
+            json!({"tier": "everything"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let o: proto::Optimization = a
+        .ok(a.post(
+            &proto::routes::optimize("alpha", LEEK),
+            json!({"dry_run": true}),
+        ))
+        .await;
+    let plan = o.submitted.unwrap().plan;
+    assert_eq!(plan.action, "leek.capital");
+    assert!(!plan.saved);
+    assert!(matches!(
+        plan.request,
+        proto::Request::LeekCapital { evidence: Some(ref ev), .. } if ev.validated
+    ));
+    assert!(plan.risks.iter().any(|r| r.kind == "validated"));
+    assert!(
+        plan.risks
+            .iter()
+            .any(|r| r.message.starts_with("solo: +30 Elo"))
+    );
 }

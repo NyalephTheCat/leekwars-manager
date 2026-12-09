@@ -19,6 +19,10 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/accounts/{account}/daily", get(daily))
         .route("/api/accounts/{account}/opponents", get(opponents))
+        .route(
+            "/api/accounts/{account}/leeks/{leek}/optimize",
+            post(optimize),
+        )
         .route(proto::routes::ROUTINES, get(routines))
         .route("/api/routines/runs", get(runs))
         .route("/api/routines/{name}/run", post(run))
@@ -55,6 +59,25 @@ async fn opponents(
     Ok(Json(dto(&s
         .manager
         .garden_opponents(&account, &target)
+        .await?)?))
+}
+
+/// Re-optimises a leek with the installed planner (fights on this machine: minutes) and
+/// plans what it finds, as `lw loadout optimize`.
+async fn optimize(
+    State(s): State<AppState>,
+    Path((account, leek)): Path<(String, u64)>,
+    Json(body): Json<proto::OptimizeRequest>,
+) -> ApiResult<proto::Optimization> {
+    let tier = body
+        .tier
+        .as_deref()
+        .map(str::parse::<manager_core::OptimizeTier>)
+        .transpose()
+        .map_err(Failure::bad_request)?;
+    Ok(Json(dto(&s
+        .manager
+        .optimize_leek(&account, leek, tier, body.dry_run)
         .await?)?))
 }
 

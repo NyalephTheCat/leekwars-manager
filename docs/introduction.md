@@ -19,7 +19,8 @@ manager-core ── plan → confirm engine, accounts and credentials, features
    │      └── manager-store: config.toml, SQLite (accounts, plans, log, deployments)
    ├── leekwars-api (leekwars-core): HTTP client, typed endpoints, rate limit
    ├── leekwars-data, leekwars-fightlog (corpus)
-   └── lab-loadout (feature `lab`): loadout model and game rules
+   └── lab-loadout, lab-arena, lab-ledger (feature `lab`): loadout model and game rules,
+       the per-leek re-optimisation (fights on the generator, the lab's opponent pools)
 ```
 
 - **One core** (D-016, M-001). Front-ends hold no logic: they turn arguments into calls on
@@ -35,6 +36,7 @@ manager-core ── plan → confirm engine, accounts and credentials, features
 | Feature | Reads | Writes (plan → confirm) |
 |---|---|---|
 | Accounts and leeks | farmer, leeks, characteristics, capital, equipment, the worn loadout (capital inferred), saved loadouts | — |
+| Re-optimisation | flagged leeks (level-ups, unlocks) and what the last re-optimisation found; the lab's planner played locally (fight types the leek plays, opponents near its level, its own AI) | its answer as a `loadout.apply` or `leek.capital` plan carrying the evidence (see [Re-optimisation](daily.md#re-optimisation)) |
 | Loadouts | — | apply a build file (official loadout JSON or lab-loadout TOML/JSON) validated by lab-loadout's rules, with a restat potion when capital moves (`loadout/create` + `loadout/apply`); restat (`leek/use-potion`, admin potion first) |
 | AI sync | compare the accounts' AI folder with a local tree; deployment health (folder, compile state, leeks on it) | `git/pull` on all accounts; assign an AI to a leek (`leek/set-ai`) |
 | Inventory and market | every inventory list (weapons, chips, potions incl. admin restat potions, alteration items, components with their alterations, resources, schemes…), copies worn, market prices | buy with habs (`account` key) or crystals (session) |

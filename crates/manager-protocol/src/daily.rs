@@ -239,6 +239,9 @@ pub struct ReoptLine {
     pub reason: String,
     /// Since when (Unix seconds).
     pub at: i64,
+    /// What the last re-optimisation found (the flag stays open), if it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Items gained (or spent) by an account.

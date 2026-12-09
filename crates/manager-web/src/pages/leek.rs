@@ -170,6 +170,7 @@ fn saved_view(account: String, leek: u64, list: Vec<SavedLoadoutLine>) -> impl I
                             leek,
                             build: l.build.clone(),
                             build_name: l.name.clone(),
+                            evidence: None,
                         };
                         view! {
                             <tr>
@@ -278,6 +279,7 @@ pub fn LeekPage() -> impl IntoView {
                             leek: leek_id(),
                             build: build.get_untracked(),
                             build_name: build_name.get_untracked(),
+                            evidence: None,
                         })
                     }
                 >

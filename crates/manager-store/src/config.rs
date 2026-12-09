@@ -114,6 +114,153 @@ impl Default for ForgeConfig {
     }
 }
 
+/// Tier of a re-optimisation: how costly the changes it may propose are (each includes the
+/// cheaper ones).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum OptimizeTier {
+    /// The unspent capital and the items the account owns free: no purchase, no restat.
+    #[default]
+    Spend,
+    /// Also items bought or crafted (within `habs_cap`).
+    Purchases,
+    /// Also capital moved with a restat potion.
+    Restat,
+    /// Also alteration attempts at the forge.
+    Forge,
+}
+
+impl fmt::Display for OptimizeTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            OptimizeTier::Spend => "spend",
+            OptimizeTier::Purchases => "purchases",
+            OptimizeTier::Restat => "restat",
+            OptimizeTier::Forge => "forge",
+        })
+    }
+}
+
+impl FromStr for OptimizeTier {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "spend" => Ok(OptimizeTier::Spend),
+            "purchases" => Ok(OptimizeTier::Purchases),
+            "restat" => Ok(OptimizeTier::Restat),
+            "forge" => Ok(OptimizeTier::Forge),
+            other => Err(format!(
+                "unknown tier `{other}` (spend, purchases, restat, forge)"
+            )),
+        }
+    }
+}
+
+/// How the re-optimisation's fights run their AIs (same results; speed differs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineMode {
+    /// The interpreter (slow, nothing to compile).
+    Interpreter,
+    /// The JIT.
+    #[default]
+    Jit,
+    /// Native plugins compiled once into the lab's cache (fastest on long runs).
+    Plugin,
+}
+
+/// Where the re-optimisation finds opponents near the leek's level.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolSource {
+    /// The lab's ledger, else the suite files of the private corpus.
+    #[default]
+    Auto,
+    /// The lab's ledger only.
+    Ledger,
+    /// The suite files only.
+    Corpus,
+    /// None: screening against the account's own builds only.
+    None,
+}
+
+/// Per-leek re-optimisation settings (`[optimize]`): `loadout.optimize` and `lw loadout
+/// optimize`, through the lab's planner (feature `lab`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OptimizeConfig {
+    /// Observations per candidate and fight type in the screening.
+    pub screening_pairs: u32,
+    /// Observations (at most) of the sequential test of each tier's best candidate per fight
+    /// type, on fresh seeds; 0: screening only (never "validated").
+    pub validation_pairs: u32,
+    /// Also propose builds with items bought or crafted.
+    pub allow_purchases: bool,
+    /// At most this many habs for a purchase proposal.
+    pub habs_cap: Option<u64>,
+    /// Also propose builds with the capital moved (a restat potion).
+    pub allow_restat: bool,
+    /// Also plan alteration attempts (reported; the forge has its own plans).
+    pub allow_forge: bool,
+    /// Seconds one leek may take; the fights are cancelled after it.
+    pub timeout: u64,
+    /// Worker threads of the fights (0: every CPU).
+    pub threads: usize,
+    /// How the AIs run.
+    pub mode: EngineMode,
+    /// Where opponents come from.
+    pub pools: PoolSource,
+    /// The ledger's connection (`postgresql://…` or `host=… dbname=…`); default:
+    /// `$LEEKWARS_LAB_DB`, else the user-level cluster (never started by the manager).
+    pub ledger: Option<String>,
+    /// Suite files (`*.toml`) to draw opponents from when the ledger is not there; default:
+    /// `suites/` of the private corpus (`$LEEKWARS_PRIVATE`, or two levels above
+    /// `[workspace] fights_dir`).
+    pub suites_dir: Option<PathBuf>,
+    /// Opponents are taken within this many levels of the leek (widened when too few).
+    pub level_gap: u32,
+    /// At most this many opponents (or opponent sides) per fight type.
+    pub max_opponents: usize,
+}
+
+impl Default for OptimizeConfig {
+    fn default() -> Self {
+        OptimizeConfig {
+            screening_pairs: 24,
+            validation_pairs: 200,
+            allow_purchases: false,
+            habs_cap: None,
+            allow_restat: false,
+            allow_forge: false,
+            timeout: 900,
+            threads: 0,
+            mode: EngineMode::Jit,
+            pools: PoolSource::Auto,
+            ledger: None,
+            suites_dir: None,
+            level_gap: 10,
+            max_opponents: 40,
+        }
+    }
+}
+
+impl OptimizeConfig {
+    /// The highest tier the config allows (`allow_*`).
+    pub fn tier(&self) -> OptimizeTier {
+        if self.allow_forge {
+            OptimizeTier::Forge
+        } else if self.allow_restat {
+            OptimizeTier::Restat
+        } else if self.allow_purchases {
+            OptimizeTier::Purchases
+        } else {
+            OptimizeTier::Spend
+        }
+    }
+}
+
 /// An action that runs without a separate confirmation, within a scope and limits.
 /// Anything outside falls back to plan → confirm.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +558,8 @@ pub struct Config {
     pub workspace: WorkspaceConfig,
     /// Forge settings.
     pub forge: ForgeConfig,
+    /// Per-leek re-optimisation settings.
+    pub optimize: OptimizeConfig,
     /// Per-account settings, by account name (lower case).
     pub accounts: BTreeMap<String, AccountConfig>,
     /// Pre-approved actions.
@@ -516,6 +665,36 @@ mod tests {
         assert_eq!(c.api.min_interval_ms, 200);
         assert_eq!(c.forge.max_break_percent, 10);
         assert_eq!(Config::default().forge.max_break_percent, 2);
+        assert_eq!(c.optimize, OptimizeConfig::default());
+    }
+
+    #[test]
+    fn parses_optimize() {
+        let c = Config::parse(
+            r#"
+            [optimize]
+            screening_pairs = 8
+            validation_pairs = 0
+            allow_purchases = true
+            habs_cap = 200000
+            timeout = 60
+            mode = "plugin"
+            pools = "corpus"
+            suites_dir = "/p/suites"
+            "#,
+        )
+        .unwrap();
+        let o = &c.optimize;
+        assert_eq!((o.screening_pairs, o.validation_pairs), (8, 0));
+        assert_eq!(o.habs_cap, Some(200_000));
+        assert_eq!(o.mode, EngineMode::Plugin);
+        assert_eq!(o.pools, PoolSource::Corpus);
+        assert_eq!(o.tier(), OptimizeTier::Purchases);
+        assert_eq!(OptimizeConfig::default().tier(), OptimizeTier::Spend);
+        assert_eq!("restat".parse::<OptimizeTier>(), Ok(OptimizeTier::Restat));
+        assert!("all".parse::<OptimizeTier>().is_err());
+        assert!(OptimizeTier::Spend < OptimizeTier::Forge);
+        assert!(Config::parse("[optimize]\nscreening = 3").is_err());
     }
 
     #[test]

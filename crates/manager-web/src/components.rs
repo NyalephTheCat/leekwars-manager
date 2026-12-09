@@ -4,7 +4,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use manager_protocol::{
-    ApiError, Call, ErrorKind, Outcome, Plan, PlanState, Request, Risk, ServerStatus, Submitted,
+    ApiError, Call, ErrorKind, OptimizeRequest, Outcome, Plan, PlanState, Request, Risk,
+    ServerStatus, Submitted,
 };
 
 use crate::api::Api;
@@ -54,6 +55,25 @@ impl Ctx {
         let proposal = self.proposal;
         spawn_local(async move {
             let result = Api.submit(&request).await;
+            proposal.set(Some(Proposal::Ready(Box::new(result))));
+        });
+    }
+
+    /// Re-optimises a leek on the server (fights: minutes) and shows the plan it makes, or
+    /// why there is none.
+    pub fn optimise(self, account: String, leek: u64) {
+        self.proposal.set(Some(Proposal::Planning));
+        let proposal = self.proposal;
+        spawn_local(async move {
+            let result = Api
+                .optimize(&account, leek, &OptimizeRequest::default())
+                .await
+                .and_then(|o| {
+                    o.submitted.ok_or(ApiError {
+                        kind: ErrorKind::Refused,
+                        message: format!("{}: {}", o.leek_name, o.message),
+                    })
+                });
             proposal.set(Some(Proposal::Ready(Box::new(result))));
         });
     }

@@ -347,3 +347,73 @@ so that plans confirmed by hand (the owner confirms every plan) are covered. Rej
 lab's availability model (`Budget::acquire`; it is behind the `lab` feature and also prices
 purchases) for this yes/no check, a run-level diff (it misses plans confirmed after the run,
 and counts purchases of other steps as loot).
+
+## M-031 — `loadout.optimize` runs the lab's per-leek planner locally · 2026-12-09
+
+The `LeekOptimizer` hook of M-029 gets its implementation: `LabOptimizer` (feature `lab`,
+installed by `lw` and `lw serve` through `ManagerBuilder::lab_optimizer`) calls
+`lab_loadout::reoptimize::reoptimize_leek` (leekwars-lab v0.2.0, which the manager now depends
+on with lab-arena, lab-ledger and the generator v0.2.1 it plays fights with). The core gathers
+the context from the account (`Manager::reopt_context`: the leek as worn, the other leeks as
+worn, the free stock with potions, the fight types it plays with their allies, the AI it runs
+read from the account, else the local `[workspace] ai_dir`, the `[optimize]` settings); the
+optimizer is a pure function of that context and the game data, run off the async runtime
+(`spawn_blocking`), the ledger read on a thread of its own (its PostgreSQL client runs its own
+runtime), the fights cancelled after `timeout`. The pilot drives both sides (the lab's model);
+every fight type weighs the same. `lw loadout optimize` and the web's "Optimise" button
+(`POST /api/accounts/{account}/leeks/{leek}/optimize`) run it for one leek, flagged or not.
+Rejected: a ledger-only planner (no answer without PostgreSQL), weighting the types by the
+leek's recent fights (a later refinement; the shares change with the routines anyway),
+running the planner inside the fight plan (M-029).
+
+## M-032 — Opponents: the lab's pools near the level, else screening only · 2026-12-09
+
+Opponents come from the lab's pools rather than from the garden's current offer: the suites of
+the ledger (latest version of each name; the user-level cluster, `$LEEKWARS_LAB_DB` or
+`[optimize] ledger`; the manager never starts it), else the suite files of the private corpus
+resolved locally (`[optimize] suites_dir`, default `$LEEKWARS_PRIVATE/suites` or two levels
+above `[workspace] fights_dir`). Solo: the builds within `level_gap` levels, the window doubled
+until there are 8, nearest first, at most `max_opponents`; farmer and team: the suites' real
+compositions of near mean level, else sides of near-level builds (noted). With no pool at all
+the candidates are screened against the leek's own build and the account's leeks, validation
+is off, and the answer says why: it can rank changes that are clearly better (a weapon where
+there was none) but never claims "validated". Rejected: the garden's offer (five opponents that
+change after every fight), public fixtures as a fallback (level 301 only).
+
+## M-033 — The answer is a normal plan carrying its evidence · 2026-12-09
+
+The recommended proposal becomes `leek.capital` when only the unspent capital moves to one
+characteristic, else `loadout.apply` with the build in lab-loadout TOML; both requests gained an
+optional `evidence` (planner, proposal, tier, validated, Elo ± 95 % interval and pairs per fight
+type, fights, seconds, pools, notes), part of the hashed request and shown as the plan's risks
+(`validated` info or `unvalidated` caution, one `elo` line per type, `simulation`, `note`).
+Purchase and forge proposals are reported, not planned (the step is refused with what to buy or
+alter: market and forge plans exist for that). `Request` (core and protocol) is no longer `Eq`
+(the evidence holds floats). Rejected: a separate `loadout.optimize` plan type (the account
+write is the same as a hand-made one, and so are its pre-approvals), dropping unvalidated
+recommendations (screening-only answers are useful when no pool exists; the risk says so).
+
+## M-034 — No improvement: the flags stay, with a note · 2026-12-09
+
+When nothing beats the worn build the leek's open flags stay open and get a note
+(`leek_needs_reopt.note`, schema 4: `examined: …` with the fights behind it); routines skip a
+leek whose every open flag carries one, until a new level-up (widening the flag clears its
+note) or a new unlock adds a flag without one; `lw loadout optimize` always runs. A plan made of
+an answer clears the flags when it executes (`loadout.apply` as before, `leek.capital` when it
+carries evidence; a plain capital step does not). Dry runs and read-only mode write no note.
+Rejected: clearing the flags (M-029's first idea: a leek that levels up again soon would lose
+the reminder that its new capital is unspent), replaying every day (minutes of fights per leek
+for the same answer).
+
+## M-035 — Defaults: the spend tier, short screening, validation on fresh seeds · 2026-12-09
+
+`[optimize]` defaults: tier `spend` (new capital and owned items, no purchase or restat;
+`allow_purchases`/`habs_cap`, `allow_restat`, `allow_forge` widen what the routine proposes,
+`--tier` overrides them for one run), `screening_pairs = 24`, `validation_pairs = 200` (a
+sequential test, usually stopped much earlier), `timeout = 900` s, `threads = 0`, `mode = "jit"`
+(no compilation step; `plugin` is faster on long runs), `level_gap = 10`, `max_opponents = 40`,
+`pools = "auto"`. The seed is derived from the leek id, so an answer is reproducible. Measured
+read-only on a level-55 leek playing solo, farmer and team (14 candidates, 3168 fights with
+validation, opponents from the ledger): 616 s with the JIT, 444 s with plugins (same answer:
+no change beats the worn build); the timeout leaves room for both, `plugin` is the faster
+choice where the lab's plugin toolchain works.

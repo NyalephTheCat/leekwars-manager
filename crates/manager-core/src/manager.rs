@@ -80,6 +80,12 @@ impl ManagerBuilder {
         self
     }
 
+    /// Installs the lab's per-leek re-optimisation ([`crate::LabOptimizer`]) as the planner.
+    #[cfg(feature = "lab")]
+    pub fn lab_optimizer(self) -> Self {
+        self.optimizer(Arc::new(crate::features::optimize::LabOptimizer::new()))
+    }
+
     /// Installs a fight predictor for the `predictor` opponent policy of garden fights.
     pub fn predictor(mut self, predictor: Arc<dyn OpponentPredictor>) -> Self {
         self.predictor = Some(predictor);
@@ -1039,8 +1045,16 @@ impl Manager {
     }
 
     fn after_execution(&self, plan: &Plan, outcome: &Outcome) -> Result<()> {
-        // A build applied: the leek's build was optimised again.
-        if let Request::LoadoutApply { account, leek, .. } = &plan.request {
+        // A build applied, or the capital spent as a re-optimisation proposed: the leek's
+        // build was optimised again.
+        if let Request::LoadoutApply { account, leek, .. }
+        | Request::LeekCapital {
+            account,
+            leek,
+            evidence: Some(_),
+            ..
+        } = &plan.request
+        {
             self.store().clear_reopt(account, *leek, self.now())?;
         }
         if let Request::AiPull { folder, .. } = &plan.request {
