@@ -17,6 +17,10 @@ tournament endpoint below; the automatic battle royale is **session-only**.
 | Opponents | `GET garden/get-leek-opponents/<leek>`, `garden/get-farmer-opponents`, `garden/get-composition-opponents/<composition>` | player | about five candidates with level and talent (compositions: total level and power); a fight's target must be one of them, and the offer changes after every fight |
 | Solo / farmer / team fight | `POST garden/start-solo-fight` (`leek_id`, `target_id`), `garden/start-farmer-fight` (`target_id`), `garden/start-team-fight` (`composition_id`, `target_id`) | player | answer `{fight}`; errors are `error_fight_*` codes, e.g. `already_has_fight_in_generation` (one fight is generated at a time) or `not_enough_fights` |
 | Batches | `POST garden/start-{solo,farmer,team}-fight-batch` (`count`) | player | LW+ farmers only, by 5, 10 or 20; the site chooses the opponents |
+| A started fight | `GET fight/get/<fight>` | base | `status` 0 while it waits or is generated, 1 or more once done (`winner`); the official client polls it every 1 s, then 0.5 s more each time up to 4 s. The opponents offered change once it is generated |
+| Fight pack for habs | `POST market/buy-habs-quantity` (`item_id=50fights`, `quantity=1`) | account | the "no more fights" dialog: needs the farmer's `buy_fights_enabled`, refused while `habs_fights` (already bought) is set; the client shows the price `round(10 000 + ((total_level − 1) / 1203)^1.5 × 4 990 000)` habs; the pack (template 265, 50 fights) lands in `fight_packs` |
+| Use a fight pack | `POST item/retrieve` (`template`, `quantity`) | account | answers the `fights` added |
+| Spend capital | `POST leek/spend-capital` (`leek_id`, `characteristics` JSON of points per characteristic) | account | the leek's `capital` is what is left to spend |
 | Leek tournament | `POST leek/register-tournament`, `leek/unregister-tournament` (`leek_id`) | player | state: `tournament.registered` of `leek/get-private/<leek>` |
 | Farmer tournament | `POST farmer/register-tournament`, `farmer/unregister-tournament` | player | the farmer needs two leeks; state: `tournament.registered` of the farmer |
 | Team tournament | `POST team/register-tournament`, `team/unregister-tournament` (`composition_id`) | player | state: `garden/get`'s `tournaments.compositions` |
@@ -42,7 +46,7 @@ $ lw garden opponents --account main --leek MyLeek
 
 ## Garden fights
 
-`garden.fight` (`Request::GardenFight { account, target, count, policy }`): `target` is a leek
+`garden.fight` (`Request::GardenFight { account, target, count, policy, pacing }`): `target` is a leek
 (solo), the farmer, or a composition (team). The plan has **one call per fight** whose
 `target_id` is chosen **when the call is sent**, from the opponents offered then
 (`ParamValue::Opponent`, shown `target_id=<opponent: weakest>`); the call's answer records the
@@ -57,17 +61,65 @@ Opponent policies (`--policy`, `policy =`):
 | `weakest` (default) | lowest talent, then power, then level |
 | `suggested` | the first opponent offered |
 | `strongest` | highest talent |
+| `random` | any offered opponent, at random |
 | `predictor` | the best odds of the installed `OpponentPredictor` (e.g. a lab model); the weakest when it has no opinion; refused when none is installed |
 | `batch` | the site's batch endpoints (LW+ only, multiples of 5): no opponent choice |
 
-While the site generates the previous fight it answers `already_has_fight_in_generation`;
-the call is retried every 2 seconds (15 times at most) before failing.
+**Pacing** (`--pacing`, `pacing =`): with `wait` (the default) each fight's status is read
+(`fight/get`, like the official client) until it is generated before the next fight starts:
+its result is known, the leeks' levels are up to date (level-ups, capital), and the next
+opponent is chosen from the new offer. With `fast` the next fight starts at once; the site
+still generates one fight at a time and refuses a start meanwhile. Either way:
+
+- every start reads the opponents just before it;
+- `already_has_fight_in_generation` (the previous fight is still generated): the start is
+  retried every 2 seconds, 15 times at most, with the opponents read again each time;
+- `target_not_in_garden` (the opponent left the offer since it was read; the refusal costs
+  no fight): the opponents are read again and the fight is retried, 3 times at most;
+- a fight still refused for its opponent (or for the busy site) is reported (`N. failed: …`)
+  and the **next fights still run**; any other error (`not_enough_fights`, a credential…)
+  stops the rest of the plan. The plan ends `failed` if any fight failed; a routine reports
+  "x of y fights started" and starts the missing ones at its next run of the day.
+
+A live run of two solo fights hit `HTTP 409 error_fight_target_not_in_garden` on the second:
+it was aimed at an opponent read while the first fight was still being generated, and the
+offer had changed by the time the start was accepted. The mock site of the tests reproduces
+this (the offer rotates once a fight is generated, a stale target gets 409).
 
 ```sh
 lw garden fight --account main --leek MyLeek --count 10 --policy weakest
-lw garden fight --account main --farmer --count 5
+lw garden fight --account main --farmer --count 5 --pacing fast
 lw garden fight --account main --composition 123 --count 2
+lw garden buy-fights --account main          # the 50-fight pack for habs (a plan)
+lw loadout capital --account main --leek MyLeek --stat life
 ```
+
+## Fight packs
+
+`garden.buy_fights` (`Request::GardenBuyFights { account }`, `lw garden buy-fights`) buys the
+50-fight pack with habs and uses it: two calls, `market/buy-habs-quantity`
+(`item_id=50fights`) then `item/retrieve` (template 265). Planning reads the farmer: nothing
+to do when the pack is already bought (`habs_fights`), refused when the site sells it no
+fights (`buy_fights_enabled`) or the habs are short. The plan's cost is the price the official
+client shows (from the farmer's total level; the site charges its own), so a pre-approval
+needs `max_habs`. Both endpoints need an `account` key. Crystal packs (session only) and
+packs already owned are left to the site.
+
+## Capital
+
+`leek.capital` (`Request::LeekCapital { account, leek, stat }`, `lw loadout capital`) spends a
+leek's unspent capital on one characteristic: the points it buys from the leek's current
+value (the site's price tiers, e.g. life 4 points per capital up to 1000 bought, then 3), in
+one `leek/spend-capital` call (an `account` key). Nothing to do when the capital buys
+nothing. As a routine step after the garden fights (with `pacing = "wait"` the levels are up
+to date), it spends what level-ups brought:
+
+```toml
+{ action = "leek.capital", accounts = ["main"], leeks = ["MyLeek"], stat = "life" }
+```
+
+To follow a build instead, apply it (`lw loadout apply`, `loadout.apply`): its capital
+allocation is the target.
 
 ## Registrations
 
@@ -121,20 +173,81 @@ steps = [
 
 | Step option | Actions | Meaning |
 |---|---|---|
-| `action` | all | `garden.fight`, `tournament.register`, `tournament.unregister`, `br.register`, `br.unregister`, `ai.pull`, `fights.harvest` |
+| `action` | all | `garden.fight`, `garden.buy_fights`, `leek.capital`, `tournament.register`, `tournament.unregister`, `br.register`, `br.unregister`, `ai.pull`, `fights.harvest` |
 | `name` | all | label in the summary |
 | `accounts` | all | account names; `"*"` or none: every account with a key |
-| `leeks` | garden (solo), tournament, br | leek ids or names; `"*"` or none: every leek |
+| `leeks` | garden (solo, behaviors), leek.capital, tournament, br | leek ids or names; `"*"` or none: every leek |
 | `target` | garden | `solo` (default), `farmer`, `team` |
-| `fights` | garden | a number per leek (solo), per account (farmer) or per composition (team), or `"all"` remaining (shared evenly by the leeks for solo); default `"all"` |
+| `behavior` | garden | instead of `target`: how the solo and farmer fights are shared out (see [Fight kinds](#fight-kinds)) |
+| `weights` | garden (`solo_balanced`, `balanced`, `equalize`) | relative shares by leek name or id and `farmer` (default 1 each) |
+| `todo` | garden (`todolist`) | fights per day by leek name or id and `farmer` |
+| `fights` | garden | with `target`: a number per leek (solo), per account (farmer) or per composition (team), or `"all"` remaining (shared evenly by the leeks for solo); with `behavior`: the account's total; default `"all"` |
 | `keep` | garden | fights each account keeps (solo and farmer) |
+| `team` | garden | also start the team fights of the account's compositions (with a `behavior` or a solo / farmer `target`) |
+| `team_keep` | garden | team fights each composition keeps (with `team = true` or `target = "team"`) |
 | `policy` | garden | opponent policy (default `weakest`; `batch` rounds down to multiples of 5) |
+| `pacing` | garden | `wait` (default) or `fast` (not with `batch`) |
+| `stat` | leek.capital | the characteristic the capital goes to (`life`, `strength`, …) |
 | `entrants` | tournament | `leeks`, `farmer`, `teams` (default all three; a composition shared by several accounts is registered once) |
 | `folder`, `rebase` | ai.pull | folder (default `[workspace] ai_folder`) |
 | `limit` | fights.harvest | fights fetched at most (default all) |
 
-Options that do not apply to a step's action, unknown actions, policies or targets are
-reported by `lw routine list` and the routine does not run until they are fixed.
+Options that do not apply to a step's action, unknown actions, policies, behaviors, pacings,
+characteristics or targets, and contradictions (`behavior` with `target`, `weights` for a
+behavior without shares, `todolist` without `todo`, `solo` without `leeks`, `team_keep`
+without team fights…) are reported by `lw routine list` and the routine does not run until
+they are fixed. A `weights` or `todo` name that matches no leek of the step's accounts is an
+error of the step at run time (the other items still run).
+
+### Fight kinds
+
+A garden step either names a `target` (the options above, unchanged) or a **`behavior`** that
+shares out each account's solo and farmer fights (the site counts them together), after
+`keep`:
+
+| Behavior | Gives |
+|---|---|
+| `solo` | every fight to one leek: the first of `leeks` the account has |
+| `farmer` | every fight to the farmer |
+| `solo_balanced` | shared by the selected leeks, by `weights` (default 1 each) |
+| `balanced` | shared by the leeks and the farmer, by `weights` (`farmer` too); without farmer fights open, by the leeks only |
+| `equalize` | to the leeks below the highest selected level, in proportion to their gap (the lowest first); once the levels are equal, as `balanced` |
+| `todolist` | the counts of `todo` (per day, topped up like `fights = N`), leeks in id order then the farmer, within the fights left |
+
+Shares are split by largest remainders (10 fights at 2:1:1 give 5, 3, 2). With a behavior,
+`fights = N` is the account's total for the day (`"all"`, the default, is every fight left).
+`team = true` adds the team fights of the account's compositions, `team_keep` kept per
+composition. Distributions are computed when the routine runs, from the site's levels and
+fights left: `equalize` follows the levels from day to day, but one day's fights may take a
+leek past the others when the gap is small for its level.
+
+```toml
+[[routine]]
+name = "daily"
+steps = [
+    # Leeks and farmer 1:1:2, two fights kept; then every team fight; one fight generated at a time.
+    { action = "garden.fight", accounts = ["main"], behavior = "balanced",
+      weights = { farmer = 2 }, keep = 2, team = true, team_keep = 0, pacing = "wait" },
+    # The second account levels its youngest leek first.
+    { action = "garden.fight", accounts = ["alt"], behavior = "equalize", policy = "random" },
+    # Exact counts for a third one.
+    { action = "garden.fight", accounts = ["third"], behavior = "todolist",
+      todo = { farmer = 20, "MyLeek" = 30 } },
+    { action = "leek.capital", accounts = ["*"], stat = "life" },
+]
+```
+
+`lw routine run daily --dry-run` (and the web app's preview) shows each account's
+distribution before anything runs:
+
+```console
+1. 1 garden.fight
+   main · balanced · 40 fights left, 2 kept: solo MyLeek (L120) 10 · solo Other (L95) 9 · farmer Me 19 · team MyTeam 3
+   [would run] Start 10 solo garden fights · main · plan dry-1a2b3c4d · pre-approved by `daily garden`
+   …
+2. 2 garden.fight
+   alt · equalize · 100 fights left: solo Elder (L98) 0 · solo Young (L40) 100 · farmer Alt 0 (levels Elder L98, Young L40: the lowest first, until level 98)
+```
 
 ### Pre-approvals for routines
 
@@ -164,7 +277,22 @@ accounts = ["main"]       # needs the account's session
 ```
 
 Registrations spend nothing; unregistrations are deliberately left to the user (no entry
-above covers them).
+above covers them). A fight pack spends habs: its entry needs `max_habs` (the price grows
+with the farmer's total level, up to 5 000 000). Spending capital costs no currency, so an
+entry for `leek.capital` covers it as is (restrict it with `leeks`).
+
+```toml
+[[preapproved]]
+name = "fight pack"
+action = "garden.buy_fights"
+accounts = ["main"]
+max_habs = 400000         # per purchase
+
+[[preapproved]]
+name = "capital"
+action = "leek.capital"
+accounts = ["main"]
+```
 
 ## Scheduling
 

@@ -70,6 +70,8 @@ fn build(
         .secrets(Arc::clone(secrets) as Arc<dyn SecretStore>)
         .clock(Arc::clone(clock) as Arc<dyn manager_core::clock::Clock>)
         .read_only(read_only)
+        .busy_retry(std::time::Duration::from_millis(5))
+        .fight_poll(std::time::Duration::from_millis(1))
         .build()
         .unwrap()
 }

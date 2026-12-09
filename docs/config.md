@@ -44,7 +44,7 @@ timezone = "Europe/Paris"               # the day a routine runs once in
 [[routine]]
 name = "daily"
 steps = [
-    { action = "garden.fight", fights = "all", keep = 2 },
+    { action = "garden.fight", behavior = "balanced", keep = 2, team = true },
     { action = "tournament.register" },
     { action = "fights.harvest" },
 ]

@@ -20,14 +20,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{Error, Result};
-use crate::features::garden::{FightTarget, OpponentPolicy, fights_started};
+use crate::features::garden::{FightTarget, OpponentPolicy, Pacing, fights_started};
 use crate::features::tournament::{BR_MIN_LEVEL, Entrant};
 use crate::manager::Manager;
 use crate::plan::Request;
 
 /// The actions a routine step can have.
-pub const STEP_ACTIONS: [&str; 7] = [
+pub const STEP_ACTIONS: [&str; 9] = [
     "garden.fight",
+    "garden.buy_fights",
+    "leek.capital",
     "tournament.register",
     "tournament.unregister",
     "br.register",
@@ -128,6 +130,271 @@ pub struct StepReport {
     pub items: Vec<ItemReport>,
     /// What went wrong before any item, if anything.
     pub error: Option<String>,
+    /// Garden steps: how each account's fights were shared out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distributions: Vec<Distribution>,
+}
+
+/// How a garden step shares out an account's solo and farmer fights (`behavior`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Behavior {
+    /// Every fight to one leek (the first of `leeks` the account has).
+    Solo,
+    /// Every fight to the farmer.
+    Farmer,
+    /// Shared by the leeks (by `weights`, 1 each by default).
+    SoloBalanced,
+    /// Shared by the leeks and the farmer (by `weights`).
+    Balanced,
+    /// To the leeks below the highest level, the lowest first (shares by level gap); once
+    /// the levels are equal, as `balanced`.
+    Equalize,
+    /// The counts of `todo`, per leek and for the farmer.
+    Todolist,
+}
+
+impl Behavior {
+    /// Every behavior.
+    pub const ALL: [Behavior; 6] = [
+        Behavior::Solo,
+        Behavior::Farmer,
+        Behavior::SoloBalanced,
+        Behavior::Balanced,
+        Behavior::Equalize,
+        Behavior::Todolist,
+    ];
+
+    /// The name in configs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Behavior::Solo => "solo",
+            Behavior::Farmer => "farmer",
+            Behavior::SoloBalanced => "solo_balanced",
+            Behavior::Balanced => "balanced",
+            Behavior::Equalize => "equalize",
+            Behavior::Todolist => "todolist",
+        }
+    }
+
+    fn weighted(self) -> bool {
+        matches!(
+            self,
+            Behavior::SoloBalanced | Behavior::Balanced | Behavior::Equalize
+        )
+    }
+
+    fn with_farmer(self) -> bool {
+        matches!(
+            self,
+            Behavior::Farmer | Behavior::Balanced | Behavior::Equalize | Behavior::Todolist
+        )
+    }
+}
+
+impl std::str::FromStr for Behavior {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        Behavior::ALL
+            .into_iter()
+            .find(|b| b.as_str() == s)
+            .ok_or_else(|| {
+                format!(
+                    "unknown behavior `{s}` ({})",
+                    Behavior::ALL.map(Behavior::as_str).join(", ")
+                )
+            })
+    }
+}
+
+/// Fights of one kind for one fighter, in a [`Distribution`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// `solo`, `farmer` or `team`.
+    pub kind: String,
+    /// The leek, farmer or composition.
+    pub name: String,
+    /// Its level, if known (leeks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u16>,
+    /// Fights to start now.
+    pub fights: u32,
+}
+
+/// How a garden step shares out one account's fights.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Distribution {
+    /// Account.
+    pub account: String,
+    /// The behavior (`solo`, `balanced`, …) or the step's `target`.
+    pub behavior: String,
+    /// Solo and farmer fights left on the site.
+    pub fights_left: u32,
+    /// Of which kept unspent.
+    pub keep: u32,
+    /// Fights per fighter.
+    pub shares: Vec<Share>,
+    /// How the shares were decided, when it is not obvious.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Splits `total` by weights (largest remainders; ties to the first), e.g. 10 by 2:1:1 is
+/// 5, 3, 2.
+pub fn split(total: u32, weights: &[u32]) -> Vec<u32> {
+    let sum: u64 = weights.iter().map(|&w| u64::from(w)).sum();
+    if sum == 0 {
+        return vec![0; weights.len()];
+    }
+    let exact: Vec<(u64, u64)> = weights
+        .iter()
+        .map(|&w| {
+            let x = u64::from(total) * u64::from(w);
+            (x / sum, x % sum)
+        })
+        .collect();
+    let mut out: Vec<u32> = exact
+        .iter()
+        .map(|&(q, _)| u32::try_from(q).unwrap_or(u32::MAX))
+        .collect();
+    let given: u32 = out.iter().sum();
+    let mut order: Vec<usize> = (0..weights.len()).filter(|&i| weights[i] > 0).collect();
+    order.sort_by(|&a, &b| exact[b].1.cmp(&exact[a].1).then(a.cmp(&b)));
+    for &i in order
+        .iter()
+        .cycle()
+        .take(total.saturating_sub(given) as usize)
+    {
+        out[i] += 1;
+    }
+    out
+}
+
+/// A leek as a garden behavior sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fighter {
+    /// Leek id.
+    pub id: u64,
+    /// Name.
+    pub name: String,
+    /// Level.
+    pub level: u16,
+}
+
+/// What a behavior gives each leek and the farmer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Allocation {
+    /// Fights per leek, in the order of the leeks given.
+    pub leeks: Vec<u32>,
+    /// Fights for the farmer.
+    pub farmer: u32,
+    /// How it was decided.
+    pub note: Option<String>,
+}
+
+/// Whether a `weights` or `todo` key names a leek (by name, any case, or id).
+fn names(key: &str, leek: &Fighter) -> bool {
+    key == leek.id.to_string() || key.eq_ignore_ascii_case(&leek.name)
+}
+
+/// Shares `budget` fights between `leeks` and the farmer by a behavior. `weights` and `todo`
+/// are the step's (keys: leek names or ids, `farmer`); `todo` counts are what is still to do
+/// today. `farmer_open`: farmer fights are open to the account (else `balanced` leaves the
+/// farmer out). `solo` gives everything to the first leek given.
+pub fn distribute(
+    behavior: Behavior,
+    budget: u32,
+    leeks: &[Fighter],
+    farmer_open: bool,
+    weights: &BTreeMap<String, u32>,
+    todo: &BTreeMap<String, u32>,
+) -> Allocation {
+    let weight = |leek: &Fighter| {
+        weights
+            .iter()
+            .find(|(k, _)| names(k, leek))
+            .map_or(1, |(_, &w)| w)
+    };
+    let farmer_weight = weights.get("farmer").copied().unwrap_or(1);
+    let mut plan = Allocation {
+        leeks: vec![0; leeks.len()],
+        ..Allocation::default()
+    };
+    let shared = |plan: &mut Allocation, leek_weights: Vec<u32>, farmer: Option<u32>| {
+        let mut w = leek_weights;
+        if let Some(f) = farmer {
+            w.push(f);
+        }
+        let mut shares = split(budget, &w);
+        if farmer.is_some() {
+            plan.farmer = shares.pop().unwrap_or(0);
+        }
+        plan.leeks = shares;
+    };
+    match behavior {
+        Behavior::Solo => {
+            if let Some(first) = plan.leeks.first_mut() {
+                *first = budget;
+            }
+        }
+        Behavior::Farmer => plan.farmer = budget,
+        Behavior::SoloBalanced => shared(&mut plan, leeks.iter().map(weight).collect(), None),
+        Behavior::Balanced => {
+            if !farmer_open {
+                plan.note = Some("farmer fights are not open: the leeks share them".into());
+            }
+            shared(
+                &mut plan,
+                leeks.iter().map(weight).collect(),
+                farmer_open.then_some(farmer_weight),
+            );
+        }
+        Behavior::Equalize => {
+            let top = leeks.iter().map(|l| l.level).max().unwrap_or(0);
+            let gaps: Vec<u32> = leeks.iter().map(|l| u32::from(top - l.level)).collect();
+            if gaps.iter().any(|&g| g > 0) {
+                plan.note = Some(format!(
+                    "levels {}: the lowest first, until level {top}",
+                    leeks
+                        .iter()
+                        .map(|l| format!("{} L{}", l.name, l.level))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                shared(&mut plan, gaps, None);
+            } else {
+                plan.note = Some(format!("every leek is level {top}: balanced"));
+                shared(
+                    &mut plan,
+                    leeks.iter().map(weight).collect(),
+                    farmer_open.then_some(farmer_weight),
+                );
+            }
+        }
+        Behavior::Todolist => {
+            let mut rest = budget;
+            let mut asked = 0u32;
+            for (i, leek) in leeks.iter().enumerate() {
+                let want = todo
+                    .iter()
+                    .find(|(k, _)| names(k, leek))
+                    .map_or(0, |(_, &n)| n);
+                asked = asked.saturating_add(want);
+                plan.leeks[i] = want.min(rest);
+                rest -= plan.leeks[i];
+            }
+            let want = todo.get("farmer").copied().unwrap_or(0);
+            asked = asked.saturating_add(want);
+            plan.farmer = want.min(rest);
+            rest -= plan.farmer;
+            if asked > budget - rest {
+                plan.note = Some(format!(
+                    "the list asks for {asked} more fights; {budget} available"
+                ));
+            }
+        }
+    }
+    plan
 }
 
 /// Counts of a run.
@@ -242,33 +509,91 @@ fn list(items: &[String]) -> String {
     }
 }
 
-fn step_summary(step: &RoutineStep) -> String {
-    let accounts = format!("accounts: {}", list(&step.accounts));
-    match step.action.as_str() {
-        "garden.fight" => {
-            let fights = match step.fights {
-                None | Some(FightCount::All(_)) => "all remaining fights".to_owned(),
-                Some(FightCount::Count(n)) => format!("{n} fights"),
-            };
-            let target = step.target.as_deref().unwrap_or("solo");
+fn pairs(map: &BTreeMap<String, u32>) -> String {
+    map.iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn garden_summary(step: &RoutineStep, accounts: &str) -> String {
+    let mut parts = Vec::new();
+    let behavior = step.behavior.as_deref();
+    let target = step.target.as_deref().unwrap_or("solo");
+    match behavior {
+        Some(b) => {
+            let mut what = b.to_owned();
+            if !step.weights.is_empty() {
+                what.push_str(&format!(" (weights {})", pairs(&step.weights)));
+            }
+            if !step.todo.is_empty() {
+                what.push_str(&format!(" ({})", pairs(&step.todo)));
+            }
+            parts.push(what);
+            if b != "todolist" {
+                parts.push(match step.fights {
+                    None | Some(FightCount::All(_)) => "all remaining fights".to_owned(),
+                    Some(FightCount::Count(n)) => format!("{n} fights per account"),
+                });
+            }
+        }
+        None => {
+            parts.push(target.to_owned());
             let per = match (target, step.fights) {
                 ("solo", Some(FightCount::Count(_))) => " per leek",
                 ("team", Some(FightCount::Count(_))) => " per composition",
                 _ => "",
             };
-            format!(
-                "{target} · {fights}{per}{} · opponents: {} · {accounts}{}",
-                step.keep
-                    .map(|k| format!(" (keep {k})"))
-                    .unwrap_or_default(),
-                step.policy.as_deref().unwrap_or("weakest"),
-                if target == "solo" {
-                    format!(" · leeks: {}", list(&step.leeks))
-                } else {
-                    String::new()
-                }
-            )
+            parts.push(match step.fights {
+                None | Some(FightCount::All(_)) => "all remaining fights".to_owned(),
+                Some(FightCount::Count(n)) => format!("{n} fights{per}"),
+            });
         }
+    }
+    if let Some(k) = step.keep
+        && let Some(last) = parts.last_mut()
+    {
+        last.push_str(&format!(" (keep {k})"));
+    }
+    if step.team {
+        parts.push(format!(
+            "and team fights{}",
+            step.team_keep
+                .map(|k| format!(" (keep {k})"))
+                .unwrap_or_default()
+        ));
+    } else if target == "team"
+        && let Some(k) = step.team_keep
+    {
+        parts.push(format!("team keep {k}"));
+    }
+    parts.push(format!(
+        "opponents: {}",
+        step.policy.as_deref().unwrap_or("weakest")
+    ));
+    if step.policy.as_deref() != Some("batch") {
+        parts.push(format!(
+            "pacing: {}",
+            step.pacing.as_deref().unwrap_or("wait")
+        ));
+    }
+    parts.push(accounts.to_owned());
+    if behavior.is_some_and(|b| b != "farmer") || (behavior.is_none() && target == "solo") {
+        parts.push(format!("leeks: {}", list(&step.leeks)));
+    }
+    parts.join(" · ")
+}
+
+fn step_summary(step: &RoutineStep) -> String {
+    let accounts = format!("accounts: {}", list(&step.accounts));
+    match step.action.as_str() {
+        "garden.fight" => garden_summary(step, &accounts),
+        "garden.buy_fights" => format!("the 50-fight pack for habs · {accounts}"),
+        "leek.capital" => format!(
+            "unspent capital → {} · {accounts} · leeks: {}",
+            step.stat.as_deref().unwrap_or("?"),
+            list(&step.leeks)
+        ),
         "tournament.register" | "tournament.unregister" => format!(
             "{} · {accounts} · leeks: {}",
             if step.entrants.is_empty() {
@@ -295,6 +620,104 @@ fn step_summary(step: &RoutineStep) -> String {
         ),
         _ => accounts,
     }
+}
+
+/// What is wrong with a `garden.fight` step's options.
+fn check_garden(step: &RoutineStep) -> Vec<String> {
+    let mut problems = Vec::new();
+    let target = step.target.as_deref().unwrap_or("solo");
+    if !matches!(target, "solo" | "farmer" | "team") {
+        problems.push(format!("target `{target}` (solo, farmer, team)"));
+    }
+    if let Some(policy) = &step.policy
+        && let Err(e) = policy.parse::<OpponentPolicy>()
+    {
+        problems.push(e);
+    }
+    if let Some(pacing) = &step.pacing {
+        if let Err(e) = pacing.parse::<Pacing>() {
+            problems.push(e);
+        } else if step.policy.as_deref() == Some("batch") {
+            problems.push("`pacing` does not apply to batch fights (the site runs them)".into());
+        }
+    }
+    if step.fights == Some(FightCount::Count(0)) {
+        problems.push("0 fights".into());
+    }
+    if step.team && target == "team" {
+        problems.push(
+            "`team = true` adds team fights to solo or farmer fights; `target = \"team\"` already starts them".into(),
+        );
+    }
+    if step.team_keep.is_some() && !step.team && target != "team" {
+        problems.push("`team_keep` applies with `team = true` or `target = \"team\"`".into());
+    }
+    let Some(behavior) = &step.behavior else {
+        if target != "solo" && !step.leeks.is_empty() {
+            problems.push("`leeks` applies to solo fights only".into());
+        }
+        if !step.weights.is_empty() {
+            problems.push(
+                "`weights` applies with a `behavior` (solo_balanced, balanced, equalize)".into(),
+            );
+        }
+        if !step.todo.is_empty() {
+            problems.push("`todo` applies with `behavior = \"todolist\"`".into());
+        }
+        return problems;
+    };
+    let behavior: Behavior = match behavior.parse() {
+        Ok(b) => b,
+        Err(e) => {
+            problems.push(e);
+            return problems;
+        }
+    };
+    if step.target.is_some() {
+        problems.push(
+            "give `behavior` or `target`, not both (use `team = true` for team fights)".into(),
+        );
+    }
+    let name = behavior.as_str();
+    if behavior.weighted() {
+        if !step.weights.is_empty() && step.weights.values().all(|&w| w == 0) {
+            problems.push("every weight is 0".into());
+        }
+        if behavior == Behavior::SoloBalanced && step.weights.contains_key("farmer") {
+            problems.push(
+                "solo_balanced leaves the farmer out: no `farmer` weight (use balanced)".into(),
+            );
+        }
+    } else if !step.weights.is_empty() {
+        problems.push(format!(
+            "`weights` does not apply to {name} (solo_balanced, balanced, equalize)"
+        ));
+    }
+    if behavior == Behavior::Todolist {
+        if step.todo.is_empty() {
+            problems.push(
+                "todolist needs `todo` (e.g. todo = { farmer = 20, \"MyLeek\" = 30 })".into(),
+            );
+        }
+        if step.fights.is_some() {
+            problems.push("todolist takes its counts from `todo`, not `fights`".into());
+        }
+    } else if !step.todo.is_empty() {
+        problems.push(format!("`todo` does not apply to {name}"));
+    }
+    if behavior == Behavior::Solo && (step.leeks.is_empty() || step.leeks.iter().any(|l| l == "*"))
+    {
+        problems.push(
+            "solo needs `leeks` naming the leek (the first one an account has fights)".into(),
+        );
+    }
+    if behavior == Behavior::Farmer && !step.leeks.is_empty() {
+        problems.push("`leeks` does not apply to farmer".into());
+    }
+    if !behavior.with_farmer() && step.todo.contains_key("farmer") {
+        problems.push(format!("{name} has no farmer fights"));
+    }
+    problems
 }
 
 /// What is wrong with a routine (empty when it can run).
@@ -335,29 +758,37 @@ pub fn check_routine(routine: &Routine) -> Vec<String> {
         not_for(!garden && step.fights.is_some(), "fights");
         not_for(!garden && step.keep.is_some(), "keep");
         not_for(!garden && step.policy.is_some(), "policy");
+        not_for(!garden && step.behavior.is_some(), "behavior");
+        not_for(!garden && !step.weights.is_empty(), "weights");
+        not_for(!garden && !step.todo.is_empty(), "todo");
+        not_for(!garden && step.team, "team");
+        not_for(!garden && step.team_keep.is_some(), "team_keep");
+        not_for(!garden && step.pacing.is_some(), "pacing");
+        not_for(action != "leek.capital" && step.stat.is_some(), "stat");
         not_for(!tournament && !step.entrants.is_empty(), "entrants");
         not_for(action != "ai.pull" && step.folder.is_some(), "folder");
         not_for(action != "ai.pull" && step.rebase, "rebase");
         not_for(action != "fights.harvest" && step.limit.is_some(), "limit");
         not_for(
-            matches!(action, "ai.pull" | "fights.harvest") && !step.leeks.is_empty(),
+            matches!(action, "ai.pull" | "fights.harvest" | "garden.buy_fights")
+                && !step.leeks.is_empty(),
             "leeks",
         );
         if garden {
-            let target = step.target.as_deref().unwrap_or("solo");
-            if !matches!(target, "solo" | "farmer" | "team") {
-                problems.push(format!("{at}: target `{target}` (solo, farmer, team)"));
-            }
-            if target != "solo" && !step.leeks.is_empty() {
-                problems.push(format!("{at}: `leeks` applies to solo fights only"));
-            }
-            if let Some(policy) = &step.policy
-                && let Err(e) = policy.parse::<OpponentPolicy>()
-            {
-                problems.push(format!("{at}: {e}"));
-            }
-            if step.fights == Some(FightCount::Count(0)) {
-                problems.push(format!("{at}: 0 fights"));
+            problems.extend(check_garden(step).into_iter().map(|p| format!("{at}: {p}")));
+        }
+        if action == "leek.capital" {
+            match step.stat.as_deref() {
+                None => problems.push(format!(
+                    "{at}: `stat` is required (the characteristic the capital goes to)"
+                )),
+                Some(stat) if stat.parse::<leekwars_data::Stat>().is_err() => {
+                    problems.push(format!(
+                        "{at}: unknown characteristic `{stat}` ({})",
+                        leekwars_data::Stat::ALL.map(|s| s.api_name()).join(", ")
+                    ));
+                }
+                Some(_) => {}
             }
         }
         for e in &step.entrants {
@@ -488,6 +919,19 @@ impl Run<'_> {
         }
     }
 
+    /// Fights started today by the items under a key prefix (`<step>:<account>:`).
+    fn fights_today_under(&self, prefix: &str) -> u32 {
+        if self.options.force {
+            return 0;
+        }
+        self.today
+            .fights
+            .range(prefix.to_owned()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(_, &n)| n)
+            .sum()
+    }
+
     /// Plans a request and runs it if a pre-approval covers it (unless dry or unattended
     /// without one); the item's report.
     async fn request(&self, mut r: ItemReport, request: Request) -> Result<ItemReport> {
@@ -555,8 +999,26 @@ impl Run<'_> {
                         } else {
                             ItemState::Failed
                         };
-                        if let Some(err) = o.results.iter().find_map(|c| c.error.clone()) {
-                            r.message = Some(err);
+                        let failures: Vec<String> = o
+                            .results
+                            .iter()
+                            .filter_map(|c| {
+                                c.error
+                                    .as_ref()
+                                    .map(|e| format!("call {}: {e}", c.call + 1))
+                            })
+                            .collect();
+                        if !failures.is_empty() {
+                            r.message = Some(if s.plan.action == "garden.fight" {
+                                format!(
+                                    "{} of {} fights started; {}",
+                                    r.fights,
+                                    s.plan.cost.fights,
+                                    failures.join("; ")
+                                )
+                            } else {
+                                failures.join("; ")
+                            });
                         }
                     }
                     None => {
@@ -603,9 +1065,15 @@ impl Run<'_> {
             label: step_label(index, step),
             items: Vec::new(),
             error: None,
+            distributions: Vec::new(),
         };
         let result = match step.action.as_str() {
-            "garden.fight" => self.garden(index, step, &mut report.items).await,
+            "garden.fight" => {
+                self.garden(index, step, &mut report.items, &mut report.distributions)
+                    .await
+            }
+            "garden.buy_fights" => self.buy_fights(index, step, &mut report.items).await,
+            "leek.capital" => self.capital(index, step, &mut report.items).await,
             "tournament.register" | "tournament.unregister" => {
                 self.tournament(index, step, &mut report.items).await
             }
@@ -646,8 +1114,15 @@ impl Run<'_> {
         index: usize,
         step: &RoutineStep,
         items: &mut Vec<ItemReport>,
+        distributions: &mut Vec<Distribution>,
     ) -> Result<()> {
         let target = step.target.as_deref().unwrap_or("solo");
+        let behavior: Option<Behavior> = step
+            .behavior
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(Error::Config)?;
         let policy: OpponentPolicy = step
             .policy
             .as_deref()
@@ -655,7 +1130,16 @@ impl Run<'_> {
             .transpose()
             .map_err(Error::Config)?
             .unwrap_or_default();
+        let pacing: Pacing = step
+            .pacing
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(Error::Config)?
+            .unwrap_or_default();
+        let kind: &str = behavior.map_or(target, |b| b.as_str());
         let keep = step.keep.unwrap_or(0);
+        let team_keep = step.team_keep.unwrap_or(0);
         let fights = step.fights.unwrap_or(FightCount::All(All::All));
         let batch = |n: u32| {
             if policy == OpponentPolicy::Batch {
@@ -664,6 +1148,14 @@ impl Run<'_> {
                 n
             }
         };
+        // `weights` and `todo` names no leek of any account matched (typos).
+        let mut unmatched: BTreeSet<&str> = step
+            .weights
+            .keys()
+            .chain(step.todo.keys())
+            .map(String::as_str)
+            .filter(|k| *k != "farmer")
+            .collect();
         let mut seen_compositions = BTreeSet::new();
         for account in self.accounts(step)? {
             let state = async {
@@ -679,7 +1171,7 @@ impl Run<'_> {
                     let mut r = self.item(
                         format!("{index}:{account}"),
                         Some(&account),
-                        format!("{target} garden fights"),
+                        format!("{kind} garden fights"),
                     );
                     r.state = ItemState::Error;
                     r.message = Some(e.to_string());
@@ -687,13 +1179,107 @@ impl Run<'_> {
                     continue;
                 }
             };
-            let mut pool = u32::try_from(garden.fights.max(0))
-                .unwrap_or(0)
-                .saturating_sub(keep);
+            let left = u32::try_from(garden.fights.max(0)).unwrap_or(0);
+            let mut pool = left.saturating_sub(keep);
             let mut wanted: Vec<(String, String, FightTarget, u32)> = Vec::new();
-            match target {
-                "solo" => {
-                    let leeks = Self::select_leeks(step, &farmer);
+            let mut dist = Distribution {
+                account: account.clone(),
+                behavior: kind.to_owned(),
+                fights_left: left,
+                keep,
+                shares: Vec::new(),
+                note: None,
+            };
+            let solo_key = |id: u64| format!("{index}:{account}:solo:{id}");
+            let farmer_key = format!("{index}:{account}:farmer");
+            let leeks = Self::select_leeks(step, &farmer);
+            for l in &leeks {
+                unmatched.retain(|k| {
+                    !names(
+                        k,
+                        &Fighter {
+                            id: l.id,
+                            name: l.name.clone(),
+                            level: l.level,
+                        },
+                    )
+                });
+            }
+            match (behavior, target) {
+                (Some(b), _) => {
+                    let mut fighters: Vec<Fighter> = leeks
+                        .iter()
+                        .map(|l| Fighter {
+                            id: l.id,
+                            name: l.name.clone(),
+                            level: l.level,
+                        })
+                        .collect();
+                    if b == Behavior::Solo {
+                        // The first leek of `leeks` this account has.
+                        fighters = step
+                            .leeks
+                            .iter()
+                            .find_map(|s| fighters.iter().find(|f| names(s, f)).cloned())
+                            .into_iter()
+                            .collect();
+                        if fighters.is_empty() {
+                            dist.note = Some("none of `leeks` is this account's".into());
+                        }
+                    }
+                    let budget = match (b, fights) {
+                        (Behavior::Todolist, _) | (_, FightCount::All(_)) => pool,
+                        (_, FightCount::Count(n)) => n
+                            .saturating_sub(self.fights_today_under(&format!("{index}:{account}:")))
+                            .min(pool),
+                    };
+                    // A todolist counts what is still to do today.
+                    let todo: BTreeMap<String, u32> = step
+                        .todo
+                        .iter()
+                        .map(|(k, &n)| {
+                            let key = if k == "farmer" {
+                                farmer_key.clone()
+                            } else {
+                                fighters
+                                    .iter()
+                                    .find(|f| names(k, f))
+                                    .map_or_else(String::new, |f| solo_key(f.id))
+                            };
+                            (k.clone(), n.saturating_sub(self.fights_today(&key)))
+                        })
+                        .collect();
+                    let farmer_open = garden.farmer_enabled;
+                    let alloc = distribute(b, budget, &fighters, farmer_open, &step.weights, &todo);
+                    if dist.note.is_none() {
+                        dist.note = alloc.note;
+                    }
+                    for (f, n) in fighters.iter().zip(alloc.leeks) {
+                        if n > 0 || b != Behavior::Todolist || todo.keys().any(|k| names(k, f)) {
+                            wanted.push((
+                                solo_key(f.id),
+                                format!("solo fights for {}", f.name),
+                                FightTarget::Solo { leek: f.id },
+                                n,
+                            ));
+                        }
+                    }
+                    let farmer_wanted = match b {
+                        Behavior::Farmer => true,
+                        Behavior::Todolist => step.todo.contains_key("farmer"),
+                        Behavior::Balanced | Behavior::Equalize => farmer_open,
+                        _ => false,
+                    };
+                    if farmer_wanted {
+                        wanted.push((
+                            farmer_key.clone(),
+                            format!("farmer fights for {}", farmer.name),
+                            FightTarget::Farmer,
+                            alloc.farmer,
+                        ));
+                    }
+                }
+                (None, "solo") => {
                     let k = leeks.len() as u32;
                     let shares: Vec<u32> = match fights {
                         FightCount::All(_) => (0..k)
@@ -701,59 +1287,74 @@ impl Run<'_> {
                             .collect(),
                         FightCount::Count(n) => leeks
                             .iter()
-                            .map(|l| {
-                                n.saturating_sub(
-                                    self.fights_today(&format!("{index}:{account}:solo:{}", l.id)),
-                                )
-                            })
+                            .map(|l| n.saturating_sub(self.fights_today(&solo_key(l.id))))
                             .collect(),
                     };
                     for (l, share) in leeks.iter().zip(shares) {
                         let n = share.min(pool);
                         pool -= n;
                         wanted.push((
-                            format!("{index}:{account}:solo:{}", l.id),
+                            solo_key(l.id),
                             format!("solo fights for {}", l.name),
                             FightTarget::Solo { leek: l.id },
                             n,
                         ));
                     }
                 }
-                "farmer" => {
-                    let key = format!("{index}:{account}:farmer");
+                (None, "farmer") => {
                     let n = match fights {
                         FightCount::All(_) => pool,
-                        FightCount::Count(n) => n.saturating_sub(self.fights_today(&key)).min(pool),
+                        FightCount::Count(n) => {
+                            n.saturating_sub(self.fights_today(&farmer_key)).min(pool)
+                        }
                     };
                     wanted.push((
-                        key,
+                        farmer_key.clone(),
                         format!("farmer fights for {}", farmer.name),
                         FightTarget::Farmer,
                         n,
                     ));
                 }
-                _ => {
-                    for c in &garden.my_compositions {
-                        if !seen_compositions.insert(c.id) {
-                            continue;
-                        }
-                        let key = format!("{index}:team:{}", c.id);
-                        let left = u32::try_from(c.fights.max(0)).unwrap_or(0);
-                        let n = match fights {
-                            FightCount::All(_) => left,
-                            FightCount::Count(n) => {
-                                n.saturating_sub(self.fights_today(&key)).min(left)
-                            }
-                        };
-                        wanted.push((
-                            key,
-                            format!("team fights for {}", c.name),
-                            FightTarget::Team { composition: c.id },
-                            n,
-                        ));
+                _ => {}
+            }
+            if target == "team" || step.team {
+                for c in &garden.my_compositions {
+                    if !seen_compositions.insert(c.id) {
+                        continue;
                     }
+                    let key = format!("{index}:team:{}", c.id);
+                    let left = u32::try_from(c.fights.max(0))
+                        .unwrap_or(0)
+                        .saturating_sub(team_keep);
+                    let n = match (target, fights) {
+                        ("team", FightCount::Count(n)) => {
+                            n.saturating_sub(self.fights_today(&key)).min(left)
+                        }
+                        _ => left,
+                    };
+                    wanted.push((
+                        key,
+                        format!("team fights for {}", c.name),
+                        FightTarget::Team { composition: c.id },
+                        n,
+                    ));
                 }
             }
+            let level = |id: u64| leeks.iter().find(|l| l.id == id).map(|l| l.level);
+            for (_, title, t, n) in &wanted {
+                dist.shares.push(Share {
+                    kind: t.kind().to_owned(),
+                    name: title
+                        .split_once(" for ")
+                        .map_or_else(|| title.clone(), |(_, n)| n.to_owned()),
+                    level: match t {
+                        FightTarget::Solo { leek } => level(*leek),
+                        _ => None,
+                    },
+                    fights: batch(*n),
+                });
+            }
+            distributions.push(dist);
             for (key, title, fight_target, n) in wanted {
                 let mut r = self.item(key, Some(&account), title);
                 let n = batch(n);
@@ -780,6 +1381,94 @@ impl Run<'_> {
                     target: fight_target,
                     count: n,
                     policy,
+                    pacing,
+                };
+                items.push(self.request(r, request).await?);
+            }
+        }
+        if !unmatched.is_empty() {
+            return Err(Error::Config(format!(
+                "`weights`/`todo` name no leek of the step's accounts: {}",
+                unmatched.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    async fn buy_fights(
+        &self,
+        index: usize,
+        step: &RoutineStep,
+        items: &mut Vec<ItemReport>,
+    ) -> Result<()> {
+        for account in self.accounts(step)? {
+            let mut r = self.item(
+                format!("{index}:{account}"),
+                Some(&account),
+                "buy the fight pack with habs".into(),
+            );
+            if self.done_today(&r.item) {
+                r.state = ItemState::Done;
+                items.push(r);
+                continue;
+            }
+            let request = Request::GardenBuyFights {
+                account: account.clone(),
+            };
+            items.push(self.request(r, request).await?);
+        }
+        Ok(())
+    }
+
+    async fn capital(
+        &self,
+        index: usize,
+        step: &RoutineStep,
+        items: &mut Vec<ItemReport>,
+    ) -> Result<()> {
+        let stat = step
+            .stat
+            .clone()
+            .ok_or_else(|| Error::Config("leek.capital: no `stat`".into()))?;
+        for account in self.accounts(step)? {
+            let farmer = match async {
+                self.m
+                    .reader(&account)
+                    .await?
+                    .farmer()
+                    .await
+                    .map_err(Error::from)
+            }
+            .await
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    let mut r = self.item(
+                        format!("{index}:{account}"),
+                        Some(&account),
+                        "spend unspent capital".into(),
+                    );
+                    r.state = ItemState::Error;
+                    r.message = Some(e.to_string());
+                    items.push(r);
+                    continue;
+                }
+            };
+            for leek in Self::select_leeks(step, &farmer) {
+                let mut r = self.item(
+                    format!("{index}:{account}:{}", leek.id),
+                    Some(&account),
+                    format!("spend {}'s capital on {stat}", leek.name),
+                );
+                if leek.capital == 0 {
+                    r.message = Some("no unspent capital".into());
+                    items.push(r);
+                    continue;
+                }
+                let request = Request::LeekCapital {
+                    account: account.clone(),
+                    leek: leek.id,
+                    stat: stat.clone(),
                 };
                 items.push(self.request(r, request).await?);
             }
@@ -1331,6 +2020,170 @@ mod tests {
         };
         let problems = check_routine(&bad);
         assert_eq!(problems.len(), 6, "{problems:?}");
+    }
+
+    fn leek(id: u64, name: &str, level: u16) -> Fighter {
+        Fighter {
+            id,
+            name: name.into(),
+            level,
+        }
+    }
+
+    fn map(pairs: &[(&str, u32)]) -> BTreeMap<String, u32> {
+        pairs.iter().map(|&(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    #[test]
+    fn splits_by_weight() {
+        assert_eq!(split(10, &[2, 1, 1]), [5, 3, 2]);
+        assert_eq!(split(10, &[1, 1, 1]), [4, 3, 3]);
+        assert_eq!(split(3, &[0, 1]), [0, 3]);
+        assert_eq!(split(5, &[0, 0]), [0, 0]);
+        assert_eq!(split(0, &[1, 1]), [0, 0]);
+        assert_eq!(split(1, &[1, 3]), [0, 1]);
+    }
+
+    #[test]
+    fn behaviors_share_out_the_fights() {
+        let leeks = [
+            leek(1, "Alpha", 50),
+            leek(2, "Beta", 40),
+            leek(3, "Gamma", 45),
+        ];
+        let none = BTreeMap::new();
+        let d = |b, budget, w: &BTreeMap<String, u32>, t: &BTreeMap<String, u32>| {
+            distribute(b, budget, &leeks, true, w, t)
+        };
+        let solo = d(Behavior::Solo, 30, &none, &none);
+        assert_eq!((solo.leeks, solo.farmer), (vec![30, 0, 0], 0));
+        assert_eq!(d(Behavior::Farmer, 30, &none, &none).farmer, 30);
+        let sb = d(Behavior::SoloBalanced, 30, &map(&[("beta", 2)]), &none);
+        assert_eq!((sb.leeks, sb.farmer), (vec![8, 15, 7], 0));
+        let b = d(
+            Behavior::Balanced,
+            40,
+            &map(&[("farmer", 2), ("1", 2)]),
+            &none,
+        );
+        assert_eq!((b.leeks, b.farmer), (vec![13, 7, 7], 13));
+        // Without farmer fights, balanced leaves the farmer out.
+        let closed = distribute(Behavior::Balanced, 30, &leeks, false, &none, &none);
+        assert_eq!((closed.leeks, closed.farmer), (vec![10, 10, 10], 0));
+        assert!(closed.note.is_some());
+        // Equalize: the gaps to level 50 (Beta 10, Gamma 5).
+        let eq = d(Behavior::Equalize, 30, &none, &none);
+        assert_eq!((eq.leeks, eq.farmer), (vec![0, 20, 10], 0));
+        let same = [leek(1, "A", 60), leek(2, "B", 60)];
+        let eq = distribute(Behavior::Equalize, 30, &same, true, &none, &none);
+        assert_eq!((eq.leeks, eq.farmer), (vec![10, 10], 10));
+        // Todolist: in leek order then the farmer, within the budget.
+        let todo = map(&[("farmer", 20), ("Alpha", 30), ("Gamma", 5)]);
+        let t = d(Behavior::Todolist, 40, &none, &todo);
+        assert_eq!((t.leeks, t.farmer), (vec![30, 0, 5], 5));
+        assert!(t.note.unwrap().contains("55"));
+        let t = d(Behavior::Todolist, 100, &none, &todo);
+        assert_eq!((t.leeks, t.farmer, t.note), (vec![30, 0, 5], 20, None));
+    }
+
+    #[test]
+    fn checks_behaviors() {
+        let garden = |f: fn(&mut RoutineStep)| {
+            let mut step = RoutineStep {
+                action: "garden.fight".into(),
+                ..RoutineStep::default()
+            };
+            f(&mut step);
+            check_garden(&step)
+        };
+        assert!(
+            garden(|s| {
+                s.behavior = Some("balanced".into());
+                s.weights = map(&[("farmer", 2)]);
+                s.team = true;
+                s.team_keep = Some(1);
+                s.pacing = Some("fast".into());
+                s.policy = Some("random".into());
+            })
+            .is_empty()
+        );
+        let one = |f: fn(&mut RoutineStep)| {
+            let p = garden(f);
+            assert_eq!(p.len(), 1, "{p:?}");
+            p[0].clone()
+        };
+        assert!(one(|s| s.behavior = Some("lazy".into())).contains("unknown behavior"));
+        assert!(
+            one(|s| {
+                s.behavior = Some("farmer".into());
+                s.target = Some("solo".into());
+            })
+            .contains("not both")
+        );
+        assert!(one(|s| s.behavior = Some("todolist".into())).contains("needs `todo`"));
+        assert!(
+            one(|s| {
+                s.behavior = Some("todolist".into());
+                s.todo = map(&[("farmer", 1)]);
+                s.fights = Some(FightCount::Count(3));
+            })
+            .contains("not `fights`")
+        );
+        assert!(one(|s| s.behavior = Some("solo".into())).contains("needs `leeks`"));
+        assert!(
+            one(|s| {
+                s.behavior = Some("solo_balanced".into());
+                s.weights = map(&[("farmer", 1)]);
+            })
+            .contains("farmer")
+        );
+        assert!(
+            one(|s| {
+                s.behavior = Some("farmer".into());
+                s.weights = map(&[("x", 1)]);
+            })
+            .contains("`weights` does not apply")
+        );
+        assert!(one(|s| s.weights = map(&[("x", 1)])).contains("with a `behavior`"));
+        assert!(one(|s| s.team_keep = Some(1)).contains("team_keep"));
+        assert!(
+            one(|s| {
+                s.target = Some("team".into());
+                s.team = true;
+            })
+            .contains("already starts them")
+        );
+        assert!(one(|s| s.pacing = Some("slow".into())).contains("unknown pacing"));
+        assert!(
+            one(|s| {
+                s.pacing = Some("wait".into());
+                s.policy = Some("batch".into());
+            })
+            .contains("batch")
+        );
+        // Options of other actions.
+        let r = Routine {
+            name: "x".into(),
+            description: None,
+            steps: vec![
+                RoutineStep {
+                    action: "leek.capital".into(),
+                    ..RoutineStep::default()
+                },
+                RoutineStep {
+                    action: "leek.capital".into(),
+                    stat: Some("charisma".into()),
+                    ..RoutineStep::default()
+                },
+                RoutineStep {
+                    action: "garden.buy_fights".into(),
+                    behavior: Some("farmer".into()),
+                    leeks: vec!["x".into()],
+                    ..RoutineStep::default()
+                },
+            ],
+        };
+        assert_eq!(check_routine(&r).len(), 4, "{:?}", check_routine(&r));
     }
 
     #[test]

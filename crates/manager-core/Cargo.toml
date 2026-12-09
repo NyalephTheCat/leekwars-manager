@@ -22,6 +22,7 @@ leekwars-data.workspace = true
 leekwars-fightlog = { workspace = true, features = ["corpus"] }
 lab-loadout = { workspace = true, optional = true }
 dotenvy.workspace = true
+getrandom.workspace = true
 jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 keyring.workspace = true
 serde.workspace = true

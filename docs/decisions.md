@@ -224,3 +224,60 @@ chunks of 500 and removes what it wrote; a fetch failing five times is given up.
 without a date or not finished are not written. Rejected: paging the histories back (the
 site offers no paging for them), keeping the backlog in the corpus directory (it is shared
 data, the queue is the manager's state).
+
+## M-023 — Garden fights wait for the previous fight; a stale opponent is chosen again · 2026-12-09
+
+A live plan of two solo fights failed on the second with `HTTP 409
+error_fight_target_not_in_garden`: its opponent was read while the first fight was still
+being generated, and the garden's offer changed once it was. Each start now reads the
+opponents just before it, also on every retry; with `pacing = wait` (the default) the
+executor first polls the previous fight's `fight/get` until its `status` is 1 or more (the
+official client's signal, with its delays: 1 s, +0.5 s, up to 4 s; at most 120 reads, then it
+goes on and the site's refusals take over). `target_not_in_garden` and the other
+opponent-specific refusals are retried against a newly read opponent (3 times; a refusal
+costs no fight). A fight still refused for its opponent, or for the busy site, is reported
+and the plan's next fights run; any other error stops the plan as before (M-002's "a failed
+call stops the plan" now has this one exception, for garden fights only). `pacing = fast`
+skips the polling. Rejected: watching `garden/get`'s fights left (it moves with fights
+started by hand and says nothing of the offer), a fixed pause between fights (too short when
+the site is busy, wasted otherwise), aborting the plan on the first refused fight.
+
+## M-024 — Fight kinds: behaviors computed when the routine runs, shown in the preview · 2026-12-09
+
+A `garden.fight` step names either a `target` (unchanged) or a `behavior` sharing out each
+account's solo and farmer fights (one counter on the site): `solo` (the first of `leeks`
+the account has), `farmer`, `solo_balanced`, `balanced` (leeks and farmer), `equalize`
+(the leeks below the highest selected level, by level gap; then balanced), `todolist`
+(`todo` counts per day). `weights` and `todo` key leeks by name or id plus `farmer`; splits
+use largest remainders; `fights = N` is then the account's total. `team = true` adds the
+compositions' team fights (`team_keep` per composition, separate from `keep`). Each
+fighter's share is still one plan per item (same item keys, so the day's idempotence and
+pre-approvals are unchanged), and the step report carries a `Distribution` per account
+(fights left, kept, shares, a note) printed by `lw routine run --dry-run` and the web
+preview. The checks refuse contradictions (`behavior` with `target`, misplaced `weights` or
+`todo`, `solo` without `leeks`…); names matching no leek are a step error at run time.
+Opponent policy `random` was added. Rejected: equalize simulating the experience of each
+fight (unknown before the fight; re-evaluating at each daily run is enough), one plan per
+account holding every kind (pre-approvals and the day's records are per fighter), reusing
+`fights = N` per leek with behaviors (a behavior shares a total).
+
+## M-025 — The habs fight pack is its own plan · 2026-12-09
+
+`garden.buy_fights` buys the 50-fight pack (`market/buy-habs-quantity`, `item_id=50fights`)
+and uses it (`item/retrieve`, template 265), both `account` scope, as found in the official
+client's "no more fights" dialog. It is a separate action and routine step, not an option of
+`garden.fight`: a purchase is an account write with its own pre-approval, which needs
+`max_habs` (M-007's default 0). The plan's cost is the price the client shows (from the
+farmer's total level); nothing is planned while `habs_fights` says it was bought. Rejected:
+crystal packs (session only; nothing pre-approves crystals by default either), using packs
+already owned without asking (left to the site).
+
+## M-026 — Capital after level-ups: a `leek.capital` step · 2026-12-09
+
+`leek.capital` spends a leek's unspent capital on one characteristic, from its current
+value through the price tiers of `leekwars-data`, in one `leek/spend-capital` call (`account`
+scope). As a routine step after the garden (whose `wait` pacing leaves the levels up to date)
+it spends what level-ups brought; leeks without capital are "nothing to do". A build's
+allocation stays `loadout.apply`'s job. Rejected: spending inside the fight plan (a different
+action to pre-approve), splitting by ratios across characteristics (one stat per step keeps
+the plan readable; several steps with `leeks` cover several leeks).

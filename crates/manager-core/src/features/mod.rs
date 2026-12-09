@@ -78,7 +78,14 @@ pub(crate) async fn draft(m: &Manager, request: &Request) -> Result<Draft> {
             target,
             count,
             policy,
+            ..
         } => garden::fight_draft(m, account, target, *count, *policy).await,
+        Request::GardenBuyFights { account } => garden::buy_fights_draft(m, account).await,
+        Request::LeekCapital {
+            account,
+            leek,
+            stat,
+        } => loadout::capital_draft(m, account, *leek, stat).await,
         Request::TournamentRegister { account, entrants } => {
             tournament::tournament_draft(m, account, entrants, true).await
         }

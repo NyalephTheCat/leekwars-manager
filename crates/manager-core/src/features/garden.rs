@@ -7,7 +7,17 @@
 //! opponents the site offers (a fight's target must be one of them, and they change with
 //! every fight); `garden/start-{solo,farmer,team}-fight` start one fight against a target;
 //! the `-batch` variants let the site choose the opponents and are reserved to LW+ farmers
-//! (batches of 5, 10 or 20). All of them need a `player` key.
+//! (batches of 5, 10 or 20). All of them need a `player` key. A started fight is generated
+//! by the site (`fight/get/<id>`: `status` 0 while it waits or is generated, 1 or more once
+//! done, as the official client polls it); one fight is generated at a time, and the
+//! opponents offered change once it is.
+//!
+//! Fight packs (the official client's "no more fights" dialog): `market/buy-habs-quantity`
+//! with `item_id=50fights` buys a 50-fight pack (template 265) for habs when the farmer's
+//! `buy_fights_enabled` is set and its `habs_fights` (already bought) is not; the price the
+//! client shows is `round(10 000 + ((total_level − 1) / 1203)^1.5 × 4 990 000)` habs; the
+//! pack lands in the inventory (`fight_packs`) and `item/retrieve` (`template`, `quantity`)
+//! turns it into fights. Both need an `account` key.
 
 use std::fmt;
 use std::str::FromStr;
@@ -75,14 +85,17 @@ pub enum OpponentPolicy {
     Predictor,
     /// The site's batch endpoints choose the opponents (LW+ farmers; 5, 10 or 20 per batch).
     Batch,
+    /// Any offered opponent, at random.
+    Random,
 }
 
 impl OpponentPolicy {
     /// Every policy.
-    pub const ALL: [OpponentPolicy; 5] = [
+    pub const ALL: [OpponentPolicy; 6] = [
         OpponentPolicy::Weakest,
         OpponentPolicy::Suggested,
         OpponentPolicy::Strongest,
+        OpponentPolicy::Random,
         OpponentPolicy::Predictor,
         OpponentPolicy::Batch,
     ];
@@ -95,6 +108,7 @@ impl OpponentPolicy {
             OpponentPolicy::Strongest => "strongest",
             OpponentPolicy::Predictor => "predictor",
             OpponentPolicy::Batch => "batch",
+            OpponentPolicy::Random => "random",
         }
     }
 }
@@ -112,9 +126,68 @@ impl FromStr for OpponentPolicy {
             .into_iter()
             .find(|p| p.as_str() == s)
             .ok_or_else(|| {
-                format!("unknown opponent policy `{s}` (weakest, suggested, strongest, predictor, batch)")
+                format!(
+                    "unknown opponent policy `{s}` (weakest, suggested, strongest, random, predictor, batch)"
+                )
             })
     }
+}
+
+/// How a plan of garden fights paces its fights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pacing {
+    /// Each fight is generated (its result known, level-ups applied) before the next one
+    /// starts; the opponents are read again after it.
+    #[default]
+    Wait,
+    /// The next fight starts as soon as the site accepts it (it still generates one fight
+    /// at a time and refuses a start meanwhile; the start is retried).
+    Fast,
+}
+
+impl Pacing {
+    /// Both pacings.
+    pub const ALL: [Pacing; 2] = [Pacing::Wait, Pacing::Fast];
+
+    /// The name in configs and requests.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pacing::Wait => "wait",
+            Pacing::Fast => "fast",
+        }
+    }
+}
+
+impl fmt::Display for Pacing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Pacing {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Pacing::ALL
+            .into_iter()
+            .find(|p| p.as_str() == s)
+            .ok_or_else(|| format!("unknown pacing `{s}` (wait, fast)"))
+    }
+}
+
+/// Site errors of a fight start that concern only the chosen opponent: the fight is
+/// retried against a new one, and a plan's other fights still run.
+const TARGET_ERRORS: [&str; 5] = [
+    "target_not_in_garden",
+    "no_such_enemy",
+    "enemy_not_in_arena",
+    "enemy_not_valid_ai",
+    "opponent_is_your_leek",
+];
+
+/// Whether a fight start's error concerns only its opponent (see [`TARGET_ERRORS`]).
+pub(crate) fn target_error(error: &str) -> bool {
+    TARGET_ERRORS.iter().any(|e| error.ends_with(e))
 }
 
 /// An opponent the garden offers.
@@ -177,11 +250,12 @@ pub trait OpponentPredictor: Send + Sync + fmt::Debug {
 }
 
 /// Chooses an opponent by a policy; `None` when there is none (or for `batch`, where the
-/// site chooses).
+/// site chooses). `roll` is a random number (`random` takes the opponent `roll % len`).
 pub fn choose(
     policy: OpponentPolicy,
     opponents: &[Opponent],
     odds: impl Fn(&Opponent) -> Option<f64>,
+    roll: u64,
 ) -> Option<&Opponent> {
     let weakest = || {
         opponents
@@ -200,9 +274,35 @@ pub fn choose(
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(o, _)| o)
             .or_else(weakest),
+        OpponentPolicy::Random => {
+            let n = u64::try_from(opponents.len()).ok().filter(|&n| n > 0)?;
+            opponents.get(usize::try_from(roll % n).ok()?)
+        }
         OpponentPolicy::Batch => None,
     }
 }
+
+/// A random number for the `random` policy (0 if the system has none to give).
+fn roll() -> u64 {
+    let mut bytes = [0u8; 8];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => 0,
+    }
+}
+
+/// The habs price of the 50-fight pack, as the official client shows it.
+pub fn fight_pack_price(total_level: u64) -> u64 {
+    let x = total_level.saturating_sub(1) as f64 / 1203.0;
+    (10_000.0 + x.powf(1.5) * (5_000_000.0 - 10_000.0)).round() as u64
+}
+
+/// The fight pack bought with habs (`market/buy-habs-quantity`'s `item_id`).
+pub const FIGHT_PACK_ITEM: &str = "50fights";
+/// Its template in the inventory (`item/retrieve`).
+pub const FIGHT_PACK_TEMPLATE: u32 = 265;
+/// Fights it holds.
+pub const FIGHT_PACK_FIGHTS: u32 = 50;
 
 /// A team composition of the account, for the garden.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +426,9 @@ pub(crate) fn flag(farmer: &leekwars_api::Farmer, key: &str) -> Option<bool> {
     farmer.other.get(key).and_then(Value::as_bool)
 }
 
+/// How many times a started fight's status is read before giving up waiting.
+pub(crate) const FIGHT_POLLS: u32 = 120;
+
 /// Fights a plan's executed calls started (a batch call counts its `count`).
 pub fn fights_started(plan: &Plan, outcome: &Outcome) -> u32 {
     outcome
@@ -398,13 +501,45 @@ impl Manager {
     ) -> Result<Opponent> {
         let opponents = self.garden_opponents(account, target).await?;
         let predictor = self.predictor();
-        choose(policy, &opponents, |o| {
-            predictor
-                .as_ref()
-                .and_then(|p| p.win_probability(account, target, o))
-        })
+        choose(
+            policy,
+            &opponents,
+            |o| {
+                predictor
+                    .as_ref()
+                    .and_then(|p| p.win_probability(account, target, o))
+            },
+            roll(),
+        )
         .cloned()
         .ok_or_else(|| Error::Refused(format!("the garden offers no {} opponent", target.kind())))
+    }
+
+    /// Waits until a started fight is generated (`fight/get/<id>` answers a `status` of 1 or
+    /// more), polling like the official client (1 s, then 0.5 s more each time up to 4 s;
+    /// scaled by the builder's `fight_poll`), at most [`FIGHT_POLLS`] times. Returns the
+    /// fight's status and winner, or `None` when it could not tell (a read failed, or it
+    /// took too long): the caller goes on, and the site's own refusals take over.
+    pub(crate) async fn wait_for_fight(&self, account: &str, fight: u64) -> Option<(i64, i64)> {
+        let client = self.reader(account).await.ok()?;
+        let base = self.fight_poll();
+        let mut delay = base;
+        for _ in 0..FIGHT_POLLS {
+            let f: Value = client
+                .get(&format!("fight/get/{fight}"), CachePolicy::Bypass)
+                .await
+                .ok()?;
+            let status = f.get("status").and_then(Value::as_i64).unwrap_or(0);
+            if status >= 1 {
+                return Some((
+                    status,
+                    f.get("winner").and_then(Value::as_i64).unwrap_or(-1),
+                ));
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay + base / 2).min(base * 4);
+        }
+        None
     }
 
     /// An account's day: fights left (garden, team, battle royale) and what is registered
@@ -654,6 +789,89 @@ pub(crate) async fn fight_draft(
     })
 }
 
+/// The plan buying the 50-fight pack with habs and turning it into fights: nothing to do
+/// when it was already bought (`habs_fights`), refused when the site does not sell fights
+/// to the farmer or the habs are short.
+pub(crate) async fn buy_fights_draft(m: &Manager, account: &str) -> Result<Draft> {
+    let client = m.reader(account).await?;
+    let farmer = client.farmer().await?;
+    let garden = m.garden(&client).await?;
+    let fights = left(garden.fights);
+    let total_level = farmer
+        .other
+        .get("total_level")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| farmer.leeks.values().map(|l| u64::from(l.level)).sum());
+    let price = fight_pack_price(total_level);
+    let inputs = json!({"fights_left": fights, "habs": farmer.habs, "price": price,
+                        "bought": flag(&farmer, "habs_fights")});
+    if flag(&farmer, "buy_fights_enabled") == Some(false) {
+        return Err(Error::Refused(format!(
+            "`{account}` cannot buy fights (the site's `buy_fights_enabled` is off)"
+        )));
+    }
+    if flag(&farmer, "habs_fights") == Some(true) {
+        return Ok(Draft {
+            inputs,
+            warnings: vec!["the habs fight pack is already bought".into()],
+            ..Draft::default()
+        });
+    }
+    if price > farmer.habs {
+        return Err(Error::Refused(format!(
+            "the {FIGHT_PACK_FIGHTS}-fight pack costs {price} habs; `{account}` has {}",
+            farmer.habs
+        )));
+    }
+    let (via, scope) = m.credential(account, "market/buy-habs-quantity").await?;
+    let (via2, scope2) = m.credential(account, "item/retrieve").await?;
+    Ok(Draft {
+        inputs,
+        calls: vec![
+            Call::new(
+                account,
+                via,
+                scope,
+                HttpMethod::Post,
+                "market/buy-habs-quantity",
+                &[("item_id", FIGHT_PACK_ITEM.to_owned()), ("quantity", "1".into())],
+                format!("buy the {FIGHT_PACK_FIGHTS}-fight pack for about {price} habs"),
+            ),
+            Call::new(
+                account,
+                via2,
+                scope2,
+                HttpMethod::Post,
+                "item/retrieve",
+                &[
+                    ("template", FIGHT_PACK_TEMPLATE.to_string()),
+                    ("quantity", "1".into()),
+                ],
+                format!("use it: {FIGHT_PACK_FIGHTS} more garden fights"),
+            ),
+        ],
+        changes: vec![
+            Change::new(
+                format!("{account} · habs"),
+                farmer.habs,
+                farmer.habs - price,
+            ),
+            Change::new(
+                format!("{account} · garden fights"),
+                fights,
+                fights + FIGHT_PACK_FIGHTS,
+            ),
+        ],
+        warnings: vec![
+            "the price is the one the official client shows (from the farmer's total level); the site charges its own".into(),
+        ],
+        cost: Cost {
+            habs: price,
+            ..Cost::default()
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,26 +893,42 @@ mod tests {
         let list = [o(1, 300, 50), o(2, 100, 60), o(3, 100, 40), o(4, 900, 50)];
         let none = |_: &Opponent| None;
         assert_eq!(
-            choose(OpponentPolicy::Suggested, &list, none).unwrap().id,
+            choose(OpponentPolicy::Suggested, &list, none, 0)
+                .unwrap()
+                .id,
             1
         );
-        assert_eq!(choose(OpponentPolicy::Weakest, &list, none).unwrap().id, 3);
         assert_eq!(
-            choose(OpponentPolicy::Strongest, &list, none).unwrap().id,
+            choose(OpponentPolicy::Weakest, &list, none, 0).unwrap().id,
+            3
+        );
+        assert_eq!(
+            choose(OpponentPolicy::Strongest, &list, none, 0)
+                .unwrap()
+                .id,
             4
         );
         // Without opinions the predictor falls back on the weakest.
         assert_eq!(
-            choose(OpponentPolicy::Predictor, &list, none).unwrap().id,
+            choose(OpponentPolicy::Predictor, &list, none, 0)
+                .unwrap()
+                .id,
             3
         );
         let odds = |o: &Opponent| Some(if o.id == 4 { 0.9 } else { 0.4 });
         assert_eq!(
-            choose(OpponentPolicy::Predictor, &list, odds).unwrap().id,
+            choose(OpponentPolicy::Predictor, &list, odds, 0)
+                .unwrap()
+                .id,
             4
         );
-        assert!(choose(OpponentPolicy::Batch, &list, none).is_none());
-        assert!(choose(OpponentPolicy::Weakest, &[], none).is_none());
+        assert!(choose(OpponentPolicy::Batch, &list, none, 0).is_none());
+        assert!(choose(OpponentPolicy::Weakest, &[], none, 0).is_none());
+        assert_eq!(
+            choose(OpponentPolicy::Random, &list, none, 6).unwrap().id,
+            3
+        );
+        assert!(choose(OpponentPolicy::Random, &[], none, 6).is_none());
     }
 
     #[test]
@@ -708,11 +942,27 @@ mod tests {
         assert!(Opponent::from_value(&json!({"name": "no id"})).is_none());
         assert_eq!("batch".parse::<OpponentPolicy>(), Ok(OpponentPolicy::Batch));
         assert!("best".parse::<OpponentPolicy>().is_err());
+        assert_eq!(
+            "random".parse::<OpponentPolicy>(),
+            Ok(OpponentPolicy::Random)
+        );
+        assert_eq!("fast".parse::<Pacing>(), Ok(Pacing::Fast));
+        assert!("slow".parse::<Pacing>().is_err());
+        assert!(target_error("error_fight_target_not_in_garden"));
+        assert!(!target_error("error_fight_not_enough_fights"));
         let t = FightTarget::Team { composition: 9 };
         assert_eq!(
             serde_json::to_value(t).unwrap(),
             json!({"kind": "team", "composition": 9})
         );
+    }
+
+    #[test]
+    fn fight_pack_prices() {
+        assert_eq!(fight_pack_price(1), 10_000);
+        assert_eq!(fight_pack_price(1204), 5_000_000);
+        // Between, the curve of the official client.
+        assert_eq!(fight_pack_price(181), 298_809);
     }
 
     #[test]

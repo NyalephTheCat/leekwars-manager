@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use manager_core::routine::{ItemState, RoutineReport, RunOptions, timer_units};
-use manager_core::{DailyStatus, Entrant, FightTarget, Manager, OpponentPolicy, Request};
+use manager_core::routine::{Distribution, ItemState, RoutineReport, RunOptions, timer_units};
+use manager_core::{DailyStatus, Entrant, FightTarget, Manager, OpponentPolicy, Pacing, Request};
 
 use crate::{Accounts, Out, print_submitted, targets};
 
@@ -44,9 +44,18 @@ pub(crate) enum GardenCmd {
         /// Fights.
         #[arg(long, default_value_t = 1)]
         count: u32,
-        /// Opponent policy: weakest, suggested, strongest, predictor, batch (LW+).
+        /// Opponent policy: weakest, suggested, strongest, random, predictor, batch (LW+).
         #[arg(long, default_value = "weakest")]
         policy: String,
+        /// Pacing: wait (each fight is generated before the next starts) or fast.
+        #[arg(long, default_value = "wait")]
+        pacing: String,
+    },
+    /// Plan buying the 50-fight pack with habs (an `account` key) and using it.
+    BuyFights {
+        /// Account.
+        #[arg(long)]
+        account: String,
     },
 }
 
@@ -221,6 +230,20 @@ fn mark(state: ItemState) -> &'static str {
     }
 }
 
+fn shares_text(d: &Distribution) -> String {
+    if d.shares.is_empty() {
+        return "nothing to share".to_owned();
+    }
+    d.shares
+        .iter()
+        .map(|s| match s.level {
+            Some(l) => format!("{} {} (L{l}) {}", s.kind, s.name, s.fights),
+            None => format!("{} {} {}", s.kind, s.name, s.fights),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn print_report(r: &RoutineReport) {
     let mode = match (r.dry_run, r.unattended) {
         (true, _) => " (dry run: nothing stored or sent)",
@@ -232,6 +255,24 @@ fn print_report(r: &RoutineReport) {
         println!("{}. {}", s.index + 1, s.label);
         if let Some(e) = &s.error {
             println!("   ERROR: {e}");
+        }
+        for d in &s.distributions {
+            println!(
+                "   {} · {} · {} fights left{}: {}{}",
+                d.account,
+                d.behavior,
+                d.fights_left,
+                if d.keep > 0 {
+                    format!(", {} kept", d.keep)
+                } else {
+                    String::new()
+                },
+                shares_text(d),
+                d.note
+                    .as_ref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            );
         }
         for i in &s.items {
             let mut line = format!("   [{}] {}", mark(i.state), i.title);
@@ -313,8 +354,10 @@ pub(crate) async fn run(m: &Manager, out: &Out, cmd: DailyCmd, home: Option<&Pat
             fighter,
             count,
             policy,
+            pacing,
         }) => {
             let policy: OpponentPolicy = policy.parse().map_err(anyhow::Error::msg)?;
+            let pacing: Pacing = pacing.parse().map_err(anyhow::Error::msg)?;
             let target = target(m, &account, &fighter).await?;
             let s = m
                 .submit(Request::GardenFight {
@@ -322,9 +365,13 @@ pub(crate) async fn run(m: &Manager, out: &Out, cmd: DailyCmd, home: Option<&Pat
                     target,
                     count,
                     policy,
+                    pacing,
                 })
                 .await?;
             print_submitted(out, &s)?;
+        }
+        DailyCmd::Garden(GardenCmd::BuyFights { account }) => {
+            print_submitted(out, &m.submit(Request::GardenBuyFights { account }).await?)?;
         }
         DailyCmd::Tournament(cmd) => {
             let (register, e) = match cmd {

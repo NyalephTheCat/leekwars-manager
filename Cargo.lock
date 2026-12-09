@@ -2539,6 +2539,7 @@ name = "manager-core"
 version = "0.1.0"
 dependencies = [
  "dotenvy",
+ "getrandom 0.4.4",
  "jiff",
  "keyring",
  "lab-loadout",

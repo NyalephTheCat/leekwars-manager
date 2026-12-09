@@ -14,8 +14,14 @@ fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(jso
 #[test]
 fn requests() {
     let r: Request = round_trip(json!({"action": "garden.fight", "account": "main",
-        "target": {"kind": "solo", "leek": 11}, "count": 3, "policy": "weakest"}));
+        "target": {"kind": "solo", "leek": 11}, "count": 3, "policy": "random", "pacing": "fast"}));
     assert_eq!(r.action(), "garden.fight");
+    let r: Request = round_trip(json!({"action": "garden.buy_fights", "account": "main"}));
+    assert_eq!(r.action(), "garden.buy_fights");
+    let r: Request = round_trip(
+        json!({"action": "leek.capital", "account": "main", "leek": 11, "stat": "life"}),
+    );
+    assert_eq!(r.action(), "leek.capital");
     let r: Request = round_trip(json!({"action": "tournament.register", "account": "main",
         "entrants": [{"kind": "leek", "leek": 11}, {"kind": "farmer"}, {"kind": "team", "composition": 5}]}));
     assert_eq!(r.action(), "tournament.register");
@@ -30,6 +36,7 @@ fn requests() {
         r,
         Request::GardenFight {
             policy: OpponentPolicy::Weakest,
+            pacing: Pacing::Wait,
             ..
         }
     ));
@@ -73,6 +80,17 @@ fn daily_status_and_routines() {
                    "nothing": 0, "done": 0, "refused": 0, "errors": 0, "fights": 3, "harvested": 0}
     }));
     assert_eq!(report.steps[0].items[0].state.as_str(), "executed");
+    assert!(report.steps[0].distributions.is_empty());
+    let step: StepReport = round_trip(json!({"index": 0, "action": "garden.fight",
+        "label": "1 garden.fight", "items": [], "error": null,
+        "distributions": [{"account": "main", "behavior": "balanced", "fights_left": 10,
+            "keep": 1, "shares": [{"kind": "solo", "name": "Sprout", "level": 50, "fights": 4},
+                                  {"kind": "farmer", "name": "Me", "fights": 5}],
+            "note": "farmer fights are open"}]}));
+    assert_eq!(
+        step.distributions[0].shares_text(),
+        "solo Sprout (L50) 4 · farmer Me 5"
+    );
     let _: RoutineInfo = round_trip(json!({"name": "daily", "description": null,
         "steps": [{"index": 0, "action": "fights.harvest", "label": "1 fights.harvest", "summary": "accounts: all"}],
         "problems": [], "runs": [{"day": "2027-01-01", "started_at": 1, "finished_at": 2,

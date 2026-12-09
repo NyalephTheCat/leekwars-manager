@@ -83,6 +83,30 @@ fn report_view(r: RoutineReport) -> impl IntoView {
                         .into_iter()
                         .flat_map(|s| {
                             let label = s.label.clone();
+                            let shares = s.distributions.iter().map(|d| {
+                                let label = label.clone();
+                                view! {
+                                    <tr>
+                                        <td>{label}</td>
+                                        <td>
+                                            {format!(
+                                                "{} · {} fights left{}",
+                                                d.behavior,
+                                                d.fights_left,
+                                                if d.keep > 0 { format!(", {} kept", d.keep) } else { String::new() },
+                                            )}
+                                        </td>
+                                        <td>{d.account.clone()}</td>
+                                        <td><Badge class="" text="shares" /></td>
+                                        <td></td>
+                                        <td class="muted">
+                                            {d.shares_text()}
+                                            {d.note.clone().map(|n| format!(" ({n})"))}
+                                        </td>
+                                    </tr>
+                                }
+                                    .into_any()
+                            }).collect::<Vec<_>>();
                             let error = s.error.clone().map(|e| {
                                 view! {
                                     <tr>
@@ -94,6 +118,7 @@ fn report_view(r: RoutineReport) -> impl IntoView {
                             });
                             error
                                 .into_iter()
+                                .chain(shares)
                                 .chain(
                                     s.items
                                         .into_iter()
@@ -255,6 +280,12 @@ pub fn RoutinesPage() -> impl IntoView {
             " tables. Each step is planned; a plan a " <code>"[[preapproved]]"</code>
             " entry covers runs at once, any other waits on the Plans page. A routine runs once a day: a second run skips what is done. Schedule one with "
             <code>"lw routine install-timer <name> --at 08:00"</code> "."
+        </p>
+        <p class="muted">
+            "Garden steps share out each account's fights by " <code>"behavior"</code>
+            " (solo, farmer, solo_balanced, balanced, equalize, todolist) or by "
+            <code>"target"</code>
+            "; the preview lists, per account, the fights each leek, the farmer and each composition would get."
         </p>
         {show(
             list,

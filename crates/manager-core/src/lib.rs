@@ -48,7 +48,7 @@ pub use features::fights::{AccountHarvest, FightLine, HarvestReport};
 pub use features::forge::{AlterationLine, ComponentLine, ForgeCatalog, ForgePreview, Roll};
 pub use features::garden::{
     CompositionDaily, DailyStatus, FightTarget, LeekDaily, Opponent, OpponentPolicy,
-    OpponentPredictor,
+    OpponentPredictor, Pacing,
 };
 pub use features::inventory::{InventoryReport, MarketLine, Stack};
 pub use features::leeks::{

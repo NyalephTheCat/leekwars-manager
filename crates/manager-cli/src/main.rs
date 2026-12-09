@@ -157,6 +157,19 @@ enum LoadoutCmd {
         #[arg(long)]
         account: String,
     },
+    /// Plan spending a leek's unspent capital on one characteristic.
+    Capital {
+        /// Leek id or name.
+        #[arg(long)]
+        leek: String,
+        /// Account.
+        #[arg(long)]
+        account: String,
+        /// Characteristic: life, strength, wisdom, agility, resistance, science, magic,
+        /// frequency, cores, ram, tp, mp.
+        #[arg(long)]
+        stat: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -410,7 +423,24 @@ fn print_outcome(outcome: &Outcome) {
     }
     for r in &outcome.results {
         match &r.error {
-            None => println!("  {}. ok", r.call + 1),
+            None => {
+                // Garden fights: the fight, the opponent chosen, and its result once known.
+                let mut detail = String::new();
+                if let Some(fight) = r.response.get("fight") {
+                    detail.push_str(&format!(" · fight {fight}"));
+                }
+                if let Some(o) = r.response.get("opponent") {
+                    detail.push_str(&format!(
+                        " against {} (talent {})",
+                        o["name"].as_str().unwrap_or("?"),
+                        o["talent"]
+                    ));
+                }
+                if r.response.pointer("/generated/status").is_some() {
+                    detail.push_str(" · generated");
+                }
+                println!("  {}. ok{detail}", r.call + 1);
+            }
             Some(e) => println!("  {}. failed: {e}", r.call + 1),
         }
     }
@@ -679,6 +709,23 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Loadout(LoadoutCmd::Restat { leek, account }) => {
             let leek = leek_id(&m, &account, &leek).await?;
             submit(&m, &out, Request::Restat { account, leek }).await?;
+        }
+        Command::Loadout(LoadoutCmd::Capital {
+            leek,
+            account,
+            stat,
+        }) => {
+            let leek = leek_id(&m, &account, &leek).await?;
+            submit(
+                &m,
+                &out,
+                Request::LeekCapital {
+                    account,
+                    leek,
+                    stat,
+                },
+            )
+            .await?;
         }
         Command::Ai(AiCmd::Pull {
             accounts,

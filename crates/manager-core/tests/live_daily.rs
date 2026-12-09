@@ -32,6 +32,10 @@ accounts = ["*"]
 name = "smoke"
 steps = [
     { action = "garden.fight", fights = "all", policy = "weakest" },
+    { action = "garden.fight", behavior = "balanced", team = true, team_keep = 0 },
+    { action = "garden.fight", behavior = "equalize", keep = 10 },
+    { action = "garden.buy_fights" },
+    { action = "leek.capital", stat = "life" },
     { action = "tournament.register" },
     { action = "br.register" },
     { action = "fights.harvest" },
@@ -117,6 +121,24 @@ async fn live_daily_read_only_smoke() {
     for s in &report.steps {
         if let Some(e) = &s.error {
             println!("step {}: error {e}", s.label);
+        }
+        for d in &s.distributions {
+            println!(
+                "  {} · {} · {} left, {} kept → {}{}",
+                s.label,
+                d.behavior,
+                d.fights_left,
+                d.keep,
+                d.shares
+                    .iter()
+                    .map(|x| format!("{} {}", x.kind, x.fights))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                d.note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            );
         }
         for i in &s.items {
             println!(

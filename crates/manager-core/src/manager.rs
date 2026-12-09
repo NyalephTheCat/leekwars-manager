@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 use crate::accounts::{self, Account, AccountInfo};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
-use crate::features::garden::OpponentPredictor;
+use crate::features::garden::{Opponent, OpponentPredictor, Pacing, target_error};
 use crate::plan::{
     self, CallResult, Draft, Outcome, PLAN_TTL_SECONDS, ParamValue, Plan, Request, redact,
 };
@@ -34,6 +34,13 @@ const BUSY_RETRY: Duration = Duration::from_secs(2);
 /// How many times a garden fight start is retried while the site is busy.
 const BUSY_RETRIES: u32 = 15;
 
+/// How many times a garden fight is retried against a new opponent when the site refuses
+/// the one chosen (`target_not_in_garden`: the offer changed since it was read).
+const TARGET_RETRIES: u32 = 3;
+
+/// The first wait between two reads of a started fight's status (the official client's).
+const FIGHT_POLL: Duration = Duration::from_secs(1);
+
 /// How long game data is reused from the cache.
 const GAME_DATA_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
@@ -49,6 +56,7 @@ pub struct ManagerBuilder {
     environment: bool,
     predictor: Option<Arc<dyn OpponentPredictor>>,
     busy_retry: Duration,
+    fight_poll: Duration,
 }
 
 impl ManagerBuilder {
@@ -62,6 +70,13 @@ impl ManagerBuilder {
     /// generating the previous fight (default 2 s).
     pub fn busy_retry(mut self, wait: Duration) -> Self {
         self.busy_retry = wait;
+        self
+    }
+
+    /// The first wait between two reads of a started garden fight's status (default 1 s,
+    /// growing by half of it up to four times it); tests shorten it.
+    pub fn fight_poll(mut self, wait: Duration) -> Self {
+        self.fight_poll = wait;
         self
     }
 
@@ -145,6 +160,7 @@ impl ManagerBuilder {
             items: OnceCell::new(),
             predictor: self.predictor,
             busy_retry: self.busy_retry,
+            fight_poll: self.fight_poll,
         })
     }
 }
@@ -175,6 +191,7 @@ pub struct Manager {
     items: OnceCell<Arc<lab_loadout::Items>>,
     predictor: Option<Arc<dyn OpponentPredictor>>,
     busy_retry: Duration,
+    fight_poll: Duration,
 }
 
 impl Manager {
@@ -190,7 +207,13 @@ impl Manager {
             environment: true,
             predictor: None,
             busy_retry: BUSY_RETRY,
+            fight_poll: FIGHT_POLL,
         }
+    }
+
+    /// The first wait between two reads of a started fight's status.
+    pub(crate) fn fight_poll(&self) -> Duration {
+        self.fight_poll
     }
 
     /// The installed fight predictor, if any.
@@ -604,7 +627,8 @@ impl Manager {
     /// Confirms a plan: refuses if read-only, unknown, not pending or expired; recomputes it
     /// and refuses (marking it stale) if its input hash changed; otherwise claims it
     /// atomically (so it runs at most once), sends its calls in order (stopping at the first
-    /// failure) and logs the outcome.
+    /// failure, except for a garden fight refused for its opponent: the next fight still
+    /// runs) and logs the outcome.
     pub async fn confirm(&self, id: &str) -> Result<Outcome> {
         self.confirm_as(id, None).await
     }
@@ -671,82 +695,40 @@ impl Manager {
         Ok(outcome)
     }
 
+    /// Sends a plan's calls in order. A failure stops the rest, except in a plan of garden
+    /// fights, where a fight refused for its opponent (or while the site was still busy) is
+    /// reported and the next fight still runs.
     async fn execute(&self, plan: &Plan) -> Vec<CallResult> {
+        let pacing = match &plan.request {
+            Request::GardenFight { pacing, .. } => Some(*pacing),
+            _ => None,
+        };
         let mut results: Vec<CallResult> = Vec::new();
         for (i, call) in plan.calls.iter().enumerate() {
-            let mut chosen = None;
-            let sent = async {
-                let mut form: Vec<(String, String)> = Vec::new();
-                for p in &call.params {
-                    let value = match &p.value {
-                        ParamValue::Text(t) => t.clone(),
-                        ParamValue::FromCall { call, pointer } => {
-                            let v = results
-                                .get(*call)
-                                .and_then(|r| r.response.pointer(pointer))
-                                .ok_or_else(|| {
-                                    Error::Refused(format!(
-                                        "{}: no `{pointer}` in the answer of call {}",
-                                        p.name,
-                                        call + 1
-                                    ))
-                                })?;
-                            match v {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            }
-                        }
-                        ParamValue::Opponent { target, policy } => {
-                            let opponent =
-                                self.choose_opponent(&call.account, target, *policy).await?;
-                            let id = opponent.id.to_string();
-                            chosen = Some(opponent);
-                            id
-                        }
-                        ParamValue::Json { value, fills } => {
-                            ParamValue::json_text(value, fills, |call, pointer| {
-                                results
-                                    .get(call)
-                                    .and_then(|r| r.response.pointer(pointer))
-                                    .cloned()
-                            })
-                            .map_err(|e| Error::Refused(format!("{}: {e}", p.name)))?
-                        }
-                    };
-                    form.push((p.name.clone(), value));
-                }
-                let pairs: Vec<(&str, &str)> =
-                    form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                let client = self.client_for(&call.account, call.via).await?;
-                let mut attempt = 0;
-                let response: Value = loop {
-                    match client
-                        .send_form(call.method.into(), &call.endpoint, &pairs)
-                        .await
-                    {
-                        // The site generates one fight at a time: wait for the previous one.
-                        Err(leekwars_api::ApiError::Api { error, .. })
-                            if call.endpoint.starts_with("garden/start-")
-                                && error.contains("already_has_fight_in_generation")
-                                && attempt < BUSY_RETRIES =>
-                        {
-                            attempt += 1;
-                            tokio::time::sleep(self.busy_retry).await;
-                        }
-                        other => break other?,
-                    }
-                };
-                Ok::<_, Error>(response)
-            }
-            .await;
-            match sent {
-                Ok(mut response) => {
+            let fight = call
+                .params
+                .iter()
+                .any(|p| matches!(p.value, ParamValue::Opponent { .. }));
+            match self.send_call(call, &results).await {
+                Ok((mut response, opponent)) => {
                     redact(&mut response);
-                    if let (Some(opponent), Value::Object(map)) = (chosen, &mut response) {
+                    if let (Some(opponent), Value::Object(map)) = (opponent, &mut response) {
                         // Which opponent was chosen (the plan only names the policy).
                         map.insert(
                             "opponent".to_owned(),
                             serde_json::to_value(opponent).unwrap_or(Value::Null),
+                        );
+                    }
+                    // Wait until the fight is generated: its result is known, the leeks'
+                    // levels are up to date, and the garden offers its next opponents.
+                    if pacing == Some(Pacing::Wait)
+                        && let Some(id) = response.get("fight").and_then(Value::as_u64)
+                        && let Some((status, winner)) = self.wait_for_fight(&call.account, id).await
+                        && let Value::Object(map) = &mut response
+                    {
+                        map.insert(
+                            "generated".to_owned(),
+                            json!({"status": status, "winner": winner}),
                         );
                     }
                     results.push(CallResult {
@@ -757,17 +739,106 @@ impl Manager {
                     });
                 }
                 Err(e) => {
+                    let message = e.to_string();
+                    let go_on = fight
+                        && matches!(&e, Error::Api(leekwars_api::ApiError::Api { error, .. })
+                            if target_error(error) || error.contains("already_has_fight_in_generation"));
                     results.push(CallResult {
                         call: i,
                         ok: false,
                         response: Value::Null,
-                        error: Some(e.to_string()),
+                        error: Some(message),
                     });
-                    break;
+                    if !go_on {
+                        break;
+                    }
                 }
             }
         }
         results
+    }
+
+    /// Sends one call: its parameters resolved from earlier answers, a garden opponent
+    /// chosen from the offer read just before. A fight start is sent again while the site
+    /// generates the previous fight, and against a newly read opponent when the one chosen
+    /// is no longer offered.
+    async fn send_call(
+        &self,
+        call: &crate::plan::Call,
+        results: &[CallResult],
+    ) -> Result<(Value, Option<Opponent>)> {
+        let client = self.client_for(&call.account, call.via).await?;
+        let mut busy = 0;
+        let mut stale = 0;
+        loop {
+            let mut chosen = None;
+            let mut form: Vec<(String, String)> = Vec::new();
+            for p in &call.params {
+                let value = match &p.value {
+                    ParamValue::Text(t) => t.clone(),
+                    ParamValue::FromCall { call, pointer } => {
+                        let v = results
+                            .get(*call)
+                            .and_then(|r| r.response.pointer(pointer))
+                            .ok_or_else(|| {
+                                Error::Refused(format!(
+                                    "{}: no `{pointer}` in the answer of call {}",
+                                    p.name,
+                                    call + 1
+                                ))
+                            })?;
+                        match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        }
+                    }
+                    ParamValue::Opponent { target, policy } => {
+                        let opponent = self.choose_opponent(&call.account, target, *policy).await?;
+                        let id = opponent.id.to_string();
+                        chosen = Some(opponent);
+                        id
+                    }
+                    ParamValue::Json { value, fills } => {
+                        ParamValue::json_text(value, fills, |call, pointer| {
+                            results
+                                .get(call)
+                                .and_then(|r| r.response.pointer(pointer))
+                                .cloned()
+                        })
+                        .map_err(|e| Error::Refused(format!("{}: {e}", p.name)))?
+                    }
+                };
+                form.push((p.name.clone(), value));
+            }
+            let pairs: Vec<(&str, &str)> =
+                form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let fight = call.endpoint.starts_with("garden/start-");
+            match client
+                .send_form::<Value>(call.method.into(), &call.endpoint, &pairs)
+                .await
+            {
+                Ok(response) => return Ok((response, chosen)),
+                // The site generates one fight at a time: wait for the previous one (and read
+                // the opponents again: the offer changes once it is generated).
+                Err(leekwars_api::ApiError::Api { error, .. })
+                    if fight
+                        && error.contains("already_has_fight_in_generation")
+                        && busy < BUSY_RETRIES =>
+                {
+                    busy += 1;
+                    tokio::time::sleep(self.busy_retry).await;
+                }
+                // The opponent left the offer since it was read: choose again (a refused
+                // start costs no fight).
+                Err(leekwars_api::ApiError::Api { error, .. })
+                    if chosen.is_some() && target_error(&error) && stale < TARGET_RETRIES =>
+                {
+                    stale += 1;
+                    tokio::time::sleep(self.busy_retry).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     fn after_execution(&self, plan: &Plan, outcome: &Outcome) -> Result<()> {

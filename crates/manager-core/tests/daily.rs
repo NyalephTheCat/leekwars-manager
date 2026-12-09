@@ -12,8 +12,8 @@ use common::*;
 use manager_core::routine::{ItemState, RunOptions};
 use manager_core::secrets::SecretStore;
 use manager_core::{
-    Entrant, Error, FightTarget, Manager, Opponent, OpponentPolicy, OpponentPredictor, Paths,
-    PlanState, Request, Token,
+    Entrant, Error, FightTarget, Manager, Opponent, OpponentPolicy, OpponentPredictor, Pacing,
+    Paths, PlanState, Request, Token,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -77,6 +77,7 @@ fn solo(count: u32, policy: OpponentPolicy) -> Request {
         target: FightTarget::Solo { leek: LEEK },
         count,
         policy,
+        pacing: Pacing::Wait,
     }
 }
 
@@ -89,7 +90,8 @@ fn manager(e: &Env, extra: &str, predictor: Option<Arc<dyn OpponentPredictor>>) 
         .token("beta", Token::new("key-beta"))
         .secrets(Arc::clone(&e.secrets) as Arc<dyn SecretStore>)
         .clock(Arc::clone(&e.clock) as Arc<dyn manager_core::clock::Clock>)
-        .busy_retry(Duration::from_millis(5));
+        .busy_retry(Duration::from_millis(5))
+        .fight_poll(Duration::from_millis(1));
     if let Some(p) = predictor {
         b = b.predictor(p);
     }
@@ -149,6 +151,7 @@ async fn garden_fight_refusals() {
                 target: FightTarget::Farmer,
                 count: 1,
                 policy: OpponentPolicy::Weakest,
+                pacing: Pacing::Wait,
             })
             .await,
     );
@@ -159,6 +162,7 @@ async fn garden_fight_refusals() {
                 target: FightTarget::Team { composition: 99 },
                 count: 1,
                 policy: OpponentPolicy::Weakest,
+                pacing: Pacing::Wait,
             })
             .await,
     );
@@ -169,6 +173,7 @@ async fn garden_fight_refusals() {
             target: FightTarget::Solo { leek: 999 },
             count: 1,
             policy: OpponentPolicy::Weakest,
+            pacing: Pacing::Wait,
         })
         .await
         .unwrap_err();
@@ -183,6 +188,7 @@ async fn garden_fight_refusals() {
             },
             count: 3,
             policy: OpponentPolicy::Suggested,
+            pacing: Pacing::Fast,
         })
         .await
         .unwrap();
@@ -678,4 +684,471 @@ async fn harvest_is_incremental() {
         .await
         .unwrap();
     assert_eq!((third.missing, third.added), (0, 0));
+}
+
+/// A garden that behaves like the site's: one fight is generated at a time (a start is
+/// refused meanwhile), the generation ends after a few requests, the opponents offered
+/// change once it has, and a start against an opponent no longer offered is refused with
+/// HTTP 409 `error_fight_target_not_in_garden` (what a live run of two fights hit).
+#[derive(Clone, Default)]
+struct LiveGarden(Arc<std::sync::Mutex<GardenState>>);
+
+#[derive(Default)]
+struct GardenState {
+    /// Offer number: opponents `100 × (round + 1) + 1..=3`.
+    round: u64,
+    /// The fight being generated, and the requests until it is done.
+    generating: Option<(u64, u32)>,
+    started: Vec<u64>,
+    refusals: Vec<String>,
+    status_reads: u32,
+    /// Starts refused as stale whatever their target (the first ones).
+    always_stale: u32,
+    /// The site has no fight left after this many starts.
+    fights: Option<u32>,
+}
+
+impl GardenState {
+    fn offer(&self) -> [u64; 3] {
+        let base = 100 * (self.round + 1);
+        [base + 1, base + 2, base + 3]
+    }
+}
+
+fn refuse(status: u16, error: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(json!({ "error": error }))
+}
+
+impl wiremock::Respond for LiveGarden {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let mut g = self.0.lock().unwrap();
+        // Every request lets the generation go on.
+        if let Some((id, left)) = g.generating {
+            if left <= 1 {
+                g.generating = None;
+                g.round += 1;
+            } else {
+                g.generating = Some((id, left - 1));
+            }
+        }
+        let path = request.url.path().to_owned();
+        if path == "/api/garden/get" {
+            return ResponseTemplate::new(200).set_body_json(garden_json(10));
+        }
+        if path.starts_with("/api/garden/get-leek-opponents/") {
+            let opponents: Vec<Value> = g
+                .offer()
+                .iter()
+                .zip([300, 100, 200])
+                .map(|(id, talent)| json!({"id": id, "name": format!("o{id}"), "level": 50, "talent": talent}))
+                .collect();
+            return ResponseTemplate::new(200).set_body_json(json!({ "opponents": opponents }));
+        }
+        if let Some(id) = path.strip_prefix("/api/fight/get/") {
+            g.status_reads += 1;
+            let id: u64 = id.parse().unwrap();
+            let status = i32::from(!matches!(g.generating, Some((f, _)) if f == id)) * 2;
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"id": id, "status": status, "winner": 1}));
+        }
+        // garden/start-solo-fight
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        let target: u64 = body
+            .split("target_id=")
+            .nth(1)
+            .and_then(|t| t.parse().ok())
+            .unwrap();
+        let error = if g.generating.is_some() {
+            Some((400, "error_fight_already_has_fight_in_generation"))
+        } else if g.fights.is_some_and(|n| g.started.len() as u32 >= n) {
+            Some((400, "error_fight_not_enough_fights"))
+        } else if g.always_stale > 0 || !g.offer().contains(&target) {
+            g.always_stale = g.always_stale.saturating_sub(1);
+            Some((409, "error_fight_target_not_in_garden"))
+        } else {
+            None
+        };
+        if let Some((status, error)) = error {
+            g.refusals.push(format!("{target}: {error}"));
+            return refuse(status, error);
+        }
+        g.started.push(target);
+        let fight = 9000 + g.started.len() as u64;
+        g.generating = Some((fight, 2));
+        ResponseTemplate::new(200).set_body_json(json!({ "fight": fight }))
+    }
+}
+
+async fn live_garden(e: &Env, state: GardenState) -> LiveGarden {
+    let live = LiveGarden(Arc::new(std::sync::Mutex::new(state)));
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"^/api/(garden/get|garden/get-leek-opponents/\d+|fight/get/\d+)$",
+        ))
+        .respond_with(live.clone())
+        .mount(&e.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/garden/start-solo-fight"))
+        .respond_with(live.clone())
+        .mount(&e.server)
+        .await;
+    live
+}
+
+fn paced(count: u32, pacing: Pacing) -> Request {
+    Request::GardenFight {
+        account: "alpha".into(),
+        target: FightTarget::Solo { leek: LEEK },
+        count,
+        policy: OpponentPolicy::Weakest,
+        pacing,
+    }
+}
+
+#[tokio::test]
+async fn each_fight_waits_for_the_previous_one_and_reads_the_new_offer() {
+    let e = env("").await;
+    let live = live_garden(&e, GardenState::default()).await;
+    let plan = e.manager.plan(paced(3, Pacing::Wait)).await.unwrap();
+    let outcome = e.manager.confirm(&plan.id).await.unwrap();
+    assert_eq!(outcome.state, PlanState::Executed, "{outcome:?}");
+    let g = live.0.lock().unwrap();
+    // The weakest of each new offer, no refusal: each start came after the previous fight
+    // was generated (its status read until done) and the opponents were read again.
+    assert_eq!(g.started, [102, 202, 302]);
+    assert!(g.refusals.is_empty(), "{:?}", g.refusals);
+    assert!(g.status_reads >= 4, "{}", g.status_reads);
+    assert_eq!(outcome.results[0].response["generated"]["status"], 2);
+    assert_eq!(outcome.results[1].response["opponent"]["id"], 202);
+}
+
+#[tokio::test]
+async fn fast_pacing_chooses_again_when_the_offer_changed() {
+    let e = env("").await;
+    let live = live_garden(&e, GardenState::default()).await;
+    let plan = e.manager.plan(paced(2, Pacing::Fast)).await.unwrap();
+    let outcome = e.manager.confirm(&plan.id).await.unwrap();
+    assert_eq!(outcome.state, PlanState::Executed, "{outcome:?}");
+    let g = live.0.lock().unwrap();
+    // The second fight was first aimed at an opponent of the old offer (the live bug), then
+    // chosen again from the new one.
+    assert_eq!(g.started, [102, 202]);
+    assert_eq!(g.refusals, ["102: error_fight_target_not_in_garden"]);
+    assert_eq!(g.status_reads, 0);
+}
+
+#[tokio::test]
+async fn a_refused_fight_does_not_stop_the_others_but_a_fatal_error_does() {
+    // Four stale refusals: the first fight is given up after its retries, the second runs.
+    let e = env("").await;
+    let live = live_garden(
+        &e,
+        GardenState {
+            always_stale: 4,
+            ..GardenState::default()
+        },
+    )
+    .await;
+    let plan = e.manager.plan(paced(2, Pacing::Wait)).await.unwrap();
+    let outcome = e.manager.confirm(&plan.id).await.unwrap();
+    assert_eq!(outcome.state, PlanState::Failed);
+    assert_eq!(outcome.results.len(), 2);
+    assert!(!outcome.results[0].ok);
+    assert!(
+        outcome.results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("target_not_in_garden")
+    );
+    assert!(outcome.results[1].ok);
+    assert_eq!(
+        manager_core::features::garden::fights_started(&plan, &outcome),
+        1
+    );
+    assert_eq!(live.0.lock().unwrap().started.len(), 1);
+
+    // No fight left (spent by hand meanwhile): the rest is not sent.
+    let e = env("").await;
+    live_garden(
+        &e,
+        GardenState {
+            fights: Some(1),
+            ..GardenState::default()
+        },
+    )
+    .await;
+    let plan = e.manager.plan(paced(3, Pacing::Wait)).await.unwrap();
+    let outcome = e.manager.confirm(&plan.id).await.unwrap();
+    assert_eq!(outcome.state, PlanState::Failed);
+    assert_eq!(outcome.results.len(), 2);
+    assert!(outcome.results[0].ok);
+    assert!(
+        outcome.results[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("not_enough_fights")
+    );
+}
+
+/// Account alpha with two leeks (Sprout L50, Bud L40), farmer fights open, a composition.
+async fn two_leeks(e: &Env) {
+    let mut farmer = farmer_json(7, 1_000_000);
+    farmer["farmer"]["leeks"]["12"] =
+        json!({"id": 12, "name": "Bud", "level": 40, "capital": 0, "talent": 80});
+    Mock::given(method("GET"))
+        .and(path("/api/farmer/get-from-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(farmer))
+        .with_priority(1)
+        .mount(&e.server)
+        .await;
+    let mut garden = garden_json(10);
+    garden["garden"]["farmer_enabled"] = json!(true);
+    get(&e.server, "garden/get", "key-alpha", garden).await;
+    for endpoint in [
+        format!("garden/get-leek-opponents/{LEEK}"),
+        "garden/get-leek-opponents/12".to_owned(),
+        "garden/get-farmer-opponents".to_owned(),
+        format!("garden/get-composition-opponents/{COMPOSITION}"),
+    ] {
+        get(
+            &e.server,
+            &endpoint,
+            "key-alpha",
+            json!({"opponents": [{"id": 201, "name": "Big", "level": 50, "talent": 500}]}),
+        )
+        .await;
+    }
+    get(
+        &e.server,
+        "fight/get/9001",
+        "key-alpha",
+        json!({"id": 9001, "status": 2, "winner": 1}),
+    )
+    .await;
+}
+
+const KINDS: &str = r#"
+[[preapproved]]
+name = "fights"
+action = "garden.fight"
+accounts = ["alpha"]
+max_fights = 100
+
+[[routine]]
+name = "kinds"
+steps = [
+    { action = "garden.fight", accounts = ["alpha"], behavior = "balanced", weights = { farmer = 2 }, keep = 1, team = true, team_keep = 1, pacing = "fast" },
+]
+
+[[routine]]
+name = "equalize"
+steps = [{ action = "garden.fight", accounts = ["alpha"], behavior = "equalize", fights = 4 }]
+
+[[routine]]
+name = "todo"
+steps = [{ action = "garden.fight", accounts = ["alpha"], behavior = "todolist", todo = { farmer = 2, "bud" = 3, "Nobody" = 1 } }]
+"#;
+
+fn shares(r: &manager_core::routine::RoutineReport) -> Vec<(String, String, u32)> {
+    r.steps[0].distributions[0]
+        .shares
+        .iter()
+        .map(|s| (s.kind.clone(), s.name.clone(), s.fights))
+        .collect()
+}
+
+fn owned(v: &[(&str, &str, u32)]) -> Vec<(String, String, u32)> {
+    v.iter()
+        .map(|&(k, n, f)| (k.to_owned(), n.to_owned(), f))
+        .collect()
+}
+
+#[tokio::test]
+async fn behaviors_share_out_the_fights_and_preview_it() {
+    let e = env(KINDS).await;
+    two_leeks(&e).await;
+    starts(&e, "garden/start-solo-fight", 4).await;
+    starts(&e, "garden/start-farmer-fight", 5).await;
+    starts(&e, "garden/start-team-fight", 2).await;
+    let dry = RunOptions {
+        dry_run: true,
+        ..RunOptions::default()
+    };
+    let info = e.manager.routines().unwrap();
+    assert!(info.iter().all(|r| r.problems.is_empty()), "{info:?}");
+    assert!(
+        info[0].steps[0]
+            .summary
+            .starts_with("balanced (weights farmer 2)")
+    );
+
+    // 10 fights, 1 kept: 9 by 1:1:2, then the composition's 3 team fights, 1 kept.
+    let preview = e.manager.run_routine("kinds", dry).await.unwrap();
+    let d = &preview.steps[0].distributions[0];
+    assert_eq!(
+        (d.fights_left, d.keep, d.behavior.as_str()),
+        (10, 1, "balanced")
+    );
+    assert_eq!(
+        shares(&preview),
+        owned(&[
+            ("solo", "Sprout", 2),
+            ("solo", "Bud", 2),
+            ("farmer", "Farmer7", 5),
+            ("team", "Squad", 2)
+        ])
+    );
+    assert_eq!(preview.totals.fights, 11);
+    assert_eq!(preview.totals.would_run, 4);
+
+    // The run starts exactly that (the mocks count the starts).
+    let run = e
+        .manager
+        .run_routine(
+            "kinds",
+            RunOptions {
+                unattended: true,
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(run.ok(), "{run:?}");
+    assert_eq!(run.totals.executed, 4);
+    assert_eq!(run.totals.fights, 11);
+    let plan = e
+        .manager
+        .plan_by_id(run.steps[0].items[0].plan_id.as_ref().unwrap())
+        .unwrap();
+    assert!(matches!(
+        plan.request,
+        Request::GardenFight {
+            pacing: Pacing::Fast,
+            ..
+        }
+    ));
+
+    // Equalize: Bud (10 levels behind) gets the 4 fights.
+    let eq = e.manager.run_routine("equalize", dry).await.unwrap();
+    assert_eq!(
+        shares(&eq),
+        owned(&[
+            ("solo", "Sprout", 0),
+            ("solo", "Bud", 4),
+            ("farmer", "Farmer7", 0)
+        ])
+    );
+    assert!(
+        eq.steps[0].distributions[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("Bud L40")
+    );
+
+    // Todolist: the counts asked (names in any case); a name matching no leek is an error.
+    let todo = e.manager.run_routine("todo", dry).await.unwrap();
+    assert_eq!(
+        shares(&todo),
+        owned(&[("solo", "Bud", 3), ("farmer", "Farmer7", 2)])
+    );
+    assert!(todo.steps[0].error.as_deref().unwrap().contains("Nobody"));
+}
+
+#[tokio::test]
+async fn fight_packs_are_bought_with_habs_through_a_plan() {
+    let config = r#"
+[[preapproved]]
+name = "fight pack"
+action = "garden.buy_fights"
+accounts = ["alpha"]
+max_habs = 300000
+"#;
+    let e = env(config).await;
+    garden(&e, 0).await;
+    let farmer = |bought: bool, habs: u64| {
+        let mut f = farmer_json(7, habs);
+        f["farmer"]["total_level"] = json!(181);
+        f["farmer"]["buy_fights_enabled"] = json!(true);
+        f["farmer"]["habs_fights"] = json!(bought);
+        f
+    };
+    // Each answer serves a number of reads (planning, then the confirmation's check).
+    let mount = |f: Value, reads: u64| {
+        Mock::given(method("GET"))
+            .and(path("/api/farmer/get-from-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(f))
+            .with_priority(1)
+            .up_to_n_times(reads)
+    };
+    mount(farmer(false, 1_000_000), 2).mount(&e.server).await;
+    expect_post(&e.server, "market/buy-habs-quantity", 1).await;
+    expect_post(&e.server, "item/retrieve", 1).await;
+    let request = Request::GardenBuyFights {
+        account: "alpha".into(),
+    };
+    let s = e.manager.submit(request.clone()).await.unwrap();
+    assert_eq!(s.plan.cost.habs, 298_809);
+    assert_eq!(s.plan.preapproval.as_deref(), Some("fight pack"));
+    assert_eq!(s.plan.changes[1].after, "50");
+    assert_eq!(s.outcome.unwrap().state, PlanState::Executed);
+    assert_eq!(
+        received(&e.server, "market/buy-habs-quantity").await[0].1,
+        "item_id=50fights&quantity=1"
+    );
+    assert_eq!(
+        received(&e.server, "item/retrieve").await[0].1,
+        "template=265&quantity=1"
+    );
+    // Already bought: nothing to do. Too few habs: refused.
+    mount(farmer(true, 1_000_000), 1).mount(&e.server).await;
+    assert!(
+        e.manager
+            .preview(request.clone())
+            .await
+            .unwrap()
+            .calls
+            .is_empty()
+    );
+    mount(farmer(false, 1_000), 1).mount(&e.server).await;
+    assert!(matches!(
+        e.manager.preview(request).await,
+        Err(Error::Refused(_))
+    ));
+}
+
+#[tokio::test]
+async fn unspent_capital_goes_to_a_characteristic() {
+    let e = env("").await;
+    expect_post(&e.server, "leek/spend-capital", 1).await;
+    // The level-50 leek has its 295 capital unspent: 250 buy 1000 life, 45 buy 135 more.
+    let plan = e
+        .manager
+        .plan(Request::LeekCapital {
+            account: "alpha".into(),
+            leek: LEEK,
+            stat: "life".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.calls.len(), 1);
+    assert_eq!(plan.changes[1].before, "295");
+    assert_eq!(plan.changes[1].after, "0");
+    e.manager.confirm(&plan.id).await.unwrap();
+    let body = &received(&e.server, "leek/spend-capital").await[0].1;
+    assert!(body.starts_with(&format!("leek_id={LEEK}&characteristics=")));
+    assert!(body.contains("1135"), "{body}");
+    assert!(matches!(
+        e.manager
+            .plan(Request::LeekCapital {
+                account: "alpha".into(),
+                leek: LEEK,
+                stat: "charisma".into(),
+            })
+            .await,
+        Err(Error::Refused(_))
+    ));
 }

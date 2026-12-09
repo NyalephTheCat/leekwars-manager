@@ -191,8 +191,9 @@ pub enum FightCount {
 }
 
 /// One step of a routine: an action and its options. Which options apply depends on the
-/// action (`garden.fight`, `tournament.register`, `tournament.unregister`, `br.register`,
-/// `br.unregister`, `ai.pull`, `fights.harvest`); the core checks them.
+/// action (`garden.fight`, `garden.buy_fights`, `leek.capital`, `tournament.register`,
+/// `tournament.unregister`, `br.register`, `br.unregister`, `ai.pull`, `fights.harvest`); the
+/// core checks them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutineStep {
@@ -218,9 +219,34 @@ pub struct RoutineStep {
     #[serde(default)]
     pub keep: Option<u32>,
     /// `garden.fight`: how opponents are chosen (`weakest`, `suggested`, `strongest`,
-    /// `predictor`, `batch`).
+    /// `random`, `predictor`, `batch`).
     #[serde(default)]
     pub policy: Option<String>,
+    /// `garden.fight`: how the solo and farmer fights are shared out, instead of `target`:
+    /// `solo` (one leek), `farmer`, `solo_balanced` (the leeks), `balanced` (the leeks and
+    /// the farmer), `equalize` (the lowest-level leeks first), `todolist` (counts in `todo`).
+    #[serde(default)]
+    pub behavior: Option<String>,
+    /// `garden.fight` (`solo_balanced`, `balanced`, `equalize`): relative shares, by leek
+    /// name or id and `farmer` (default 1 each).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub weights: BTreeMap<String, u32>,
+    /// `garden.fight` (`todolist`): fights per day, by leek name or id and `farmer`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub todo: BTreeMap<String, u32>,
+    /// `garden.fight`: also start the team fights of the account's compositions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub team: bool,
+    /// `garden.fight`: team fights each composition keeps unspent.
+    #[serde(default)]
+    pub team_keep: Option<u32>,
+    /// `garden.fight`: `wait` (default: each fight is generated before the next starts) or
+    /// `fast` (start as soon as the site accepts).
+    #[serde(default)]
+    pub pacing: Option<String>,
+    /// `leek.capital`: the characteristic unspent capital goes to (`life`, `strength`, …).
+    #[serde(default)]
+    pub stat: Option<String>,
     /// `tournament.*`: what to register (`leeks`, `farmer`, `teams`; empty: all three).
     #[serde(default)]
     pub entrants: Vec<String>,
@@ -403,6 +429,25 @@ mod tests {
         assert_eq!(daily.steps[0].fights, Some(FightCount::All(All::All)));
         assert_eq!(daily.steps[1].fights, Some(FightCount::Count(5)));
         assert_eq!(c.routine("harvest").unwrap().steps[0].limit, Some(1000));
+        let b = Config::parse(
+            r#"
+            [[routine]]
+            name = "kinds"
+            steps = [
+                { action = "garden.fight", behavior = "balanced", weights = { farmer = 2, "MyLeek" = 1 }, team = true, team_keep = 1, pacing = "fast" },
+                { action = "garden.fight", behavior = "todolist", todo = { farmer = 20, "12" = 30 } },
+                { action = "leek.capital", stat = "life" },
+            ]
+            "#,
+        )
+        .unwrap();
+        let steps = &b.routine("kinds").unwrap().steps;
+        assert_eq!(steps[0].weights["farmer"], 2);
+        assert_eq!(steps[0].weights["MyLeek"], 1);
+        assert!(steps[0].team);
+        assert_eq!(steps[0].team_keep, Some(1));
+        assert_eq!(steps[1].todo["12"], 30);
+        assert_eq!(steps[2].stat.as_deref(), Some("life"));
         assert_eq!(Config::default().daily.timezone, "Europe/Paris");
         assert!(
             Config::parse(

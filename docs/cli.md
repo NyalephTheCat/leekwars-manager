@@ -11,6 +11,7 @@ the id to confirm.
 | `lw loadout show --leek L --account A` | characteristics, capital, equipment, the worn loadout in lab-loadout's format |
 | `lw loadout apply <build> --leek L --account A` | plan applying a build (official JSON or lab-loadout TOML/JSON) |
 | `lw loadout restat --leek L --account A` | plan a restat (admin potion first; needs an `account` key or a session) |
+| `lw loadout capital --leek L --account A --stat S` | plan spending the leek's unspent capital on one characteristic (`leek/spend-capital`, an `account` key) |
 | `lw ai pull [--account A]… [--folder F] [--rebase]` | plan `git/pull` on the accounts |
 | `lw ai status [--account A]… [--folder F] [--dir D]` | compare the accounts' files with the local tree |
 | `lw ai assign <path> --leek L --account A` | plan giving a leek an AI |
@@ -24,7 +25,8 @@ the id to confirm.
 | `lw fights harvest [--account A]… [--dir D] [--limit N]` | add missing finished fights to the corpus, incrementally (a queue in the store keeps what is left for the next run) |
 | `lw daily [--account A]…` | fights left (garden, team, battle royale) and tournament / battle royale registrations |
 | `lw garden opponents --account A (--leek L \| --farmer \| --composition C)` | the opponents the garden offers now |
-| `lw garden fight --account A (--leek L \| --farmer \| --composition C) [--count N] [--policy P]` | plan garden fights; each opponent is chosen when its fight starts (`weakest`, `suggested`, `strongest`, `predictor`, `batch`) |
+| `lw garden fight --account A (--leek L \| --farmer \| --composition C) [--count N] [--policy P] [--pacing wait\|fast]` | plan garden fights; each opponent is chosen when its fight starts (`weakest`, `suggested`, `strongest`, `random`, `predictor`, `batch`); `wait` (default) lets each fight be generated before the next |
+| `lw garden buy-fights --account A` | plan buying the 50-fight pack with habs and using it (an `account` key) |
 | `lw tournament register\|unregister --account A [--leek L]… [--farmer] [--composition C]…` | plan tournament (un)registrations |
 | `lw br register\|unregister --account A [--leek L]…` | plan automatic battle royale (un)registrations (session) |
 | `lw routine list` | the config's routines, their problems and last runs |

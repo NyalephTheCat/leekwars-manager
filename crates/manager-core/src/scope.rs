@@ -70,6 +70,8 @@ pub const ENDPOINT_SCOPES: &[(&str, Scope)] = &[
     ("leek/use-potion", Scope::Account),
     ("market/buy-habs-quantity", Scope::Account),
     ("item/craft", Scope::Account),
+    ("item/retrieve", Scope::Account),
+    ("leek/spend-capital", Scope::Account),
     ("market/buy-crystals-quantity", Scope::Session),
     ("git/clone", Scope::Session),
     ("git/checkout", Scope::Session),

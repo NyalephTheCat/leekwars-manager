@@ -50,14 +50,17 @@ pub enum OpponentPolicy {
     Predictor,
     /// The site's batch endpoints (LW+; by 5, 10 or 20).
     Batch,
+    /// Any offered opponent, at random.
+    Random,
 }
 
 impl OpponentPolicy {
     /// Every policy.
-    pub const ALL: [OpponentPolicy; 5] = [
+    pub const ALL: [OpponentPolicy; 6] = [
         OpponentPolicy::Weakest,
         OpponentPolicy::Suggested,
         OpponentPolicy::Strongest,
+        OpponentPolicy::Random,
         OpponentPolicy::Predictor,
         OpponentPolicy::Batch,
     ];
@@ -70,6 +73,7 @@ impl OpponentPolicy {
             OpponentPolicy::Strongest => "strongest",
             OpponentPolicy::Predictor => "predictor",
             OpponentPolicy::Batch => "batch",
+            OpponentPolicy::Random => "random",
         }
     }
 }
@@ -77,6 +81,30 @@ impl OpponentPolicy {
 impl fmt::Display for OpponentPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// How a plan of garden fights paces its fights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pacing {
+    /// Each fight is generated before the next one starts.
+    #[default]
+    Wait,
+    /// The next fight starts as soon as the site accepts it.
+    Fast,
+}
+
+impl Pacing {
+    /// Both pacings.
+    pub const ALL: [Pacing; 2] = [Pacing::Wait, Pacing::Fast];
+
+    /// The JSON name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Pacing::Wait => "wait",
+            Pacing::Fast => "fast",
+        }
     }
 }
 
@@ -282,6 +310,58 @@ pub struct StepReport {
     pub items: Vec<ItemReport>,
     /// What went wrong before any item.
     pub error: Option<String>,
+    /// Garden steps: how each account's fights were shared out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distributions: Vec<Distribution>,
+}
+
+/// Fights of one kind for one fighter, in a [`Distribution`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// `solo`, `farmer` or `team`.
+    pub kind: String,
+    /// The leek, farmer or composition.
+    pub name: String,
+    /// Its level (leeks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u16>,
+    /// Fights to start.
+    pub fights: u32,
+}
+
+/// How a garden step shares out one account's fights.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Distribution {
+    /// Account.
+    pub account: String,
+    /// The behavior or the step's target.
+    pub behavior: String,
+    /// Solo and farmer fights left on the site.
+    pub fights_left: u32,
+    /// Of which kept unspent.
+    pub keep: u32,
+    /// Fights per fighter.
+    pub shares: Vec<Share>,
+    /// How the shares were decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Distribution {
+    /// The shares in words: `solo Sprout 4 · farmer 5 · team Squad 2`.
+    pub fn shares_text(&self) -> String {
+        if self.shares.is_empty() {
+            return "nothing to share".to_owned();
+        }
+        self.shares
+            .iter()
+            .map(|s| match s.level {
+                Some(l) => format!("{} {} (L{l}) {}", s.kind, s.name, s.fights),
+                None => format!("{} {} {}", s.kind, s.name, s.fights),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 
 /// Counts of a run.

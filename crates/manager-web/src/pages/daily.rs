@@ -5,8 +5,8 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use manager_protocol::{
-    ApiError, DailyStatus, Entrant, FightTarget, Opponent, OpponentPolicy, Request, RoutineInfo,
-    RoutineReport, RunOptions, routes,
+    ApiError, DailyStatus, Entrant, FightTarget, Opponent, OpponentPolicy, Pacing, Request,
+    RoutineInfo, RoutineReport, RunOptions, routes,
 };
 
 use crate::api::Api;
@@ -90,6 +90,36 @@ pub fn PolicyPicker(
     }
 }
 
+/// The pacing picker: wait for each fight's result before the next, or not.
+#[component]
+pub fn PacingPicker(
+    /// The chosen pacing.
+    pacing: RwSignal<Pacing>,
+) -> impl IntoView {
+    view! {
+        <label class="field" title="wait: each fight is generated (result, level-ups) before the next starts">
+            "Pacing "
+            <select on:change=move |ev| {
+                let v = event_target_value(&ev);
+                if let Some(p) = Pacing::ALL.into_iter().find(|p| p.as_str() == v) {
+                    pacing.set(p);
+                }
+            }>
+                {Pacing::ALL
+                    .into_iter()
+                    .map(|p| {
+                        view! {
+                            <option value=p.as_str() selected=move || pacing.get() == p>
+                                {p.as_str()}
+                            </option>
+                        }
+                    })
+                    .collect_view()}
+            </select>
+        </label>
+    }
+}
+
 /// The number of fights to plan.
 #[component]
 pub fn CountInput(
@@ -152,6 +182,8 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
     let account = d.account.clone();
     let count = RwSignal::new(d.fights.clamp(1, 10));
     let policy = RwSignal::new(OpponentPolicy::default());
+    let pacing = RwSignal::new(Pacing::default());
+    let buy_account = account.clone();
     let everything: Vec<Entrant> = d
         .leeks
         .iter()
@@ -172,6 +204,7 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
         <div class="actions">
             <CountInput count />
             <PolicyPicker policy />
+            <PacingPicker pacing />
             <button
                 disabled=!d.farmer_fights_enabled || d.fights == 0
                 on:click=move |_| {
@@ -180,10 +213,21 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
                         target: FightTarget::Farmer,
                         count: count.get_untracked(),
                         policy: policy.get_untracked(),
+                        pacing: pacing.get_untracked(),
                     })
                 }
             >
                 "Plan farmer fights"
+            </button>
+            <button
+                title="The 50-fight pack for habs (an account key): a plan shows the price"
+                on:click=move |_| {
+                    ctx.propose(Request::GardenBuyFights {
+                        account: buy_account.clone(),
+                    })
+                }
+            >
+                "Buy a fight pack…"
             </button>
         </div>
         <table>
@@ -257,6 +301,7 @@ fn account_daily_view(ctx: Ctx, d: DailyStatus) -> impl IntoView {
                                                 target: FightTarget::Team { composition },
                                                 count: count.get_untracked().min(fights).max(1),
                                                 policy: policy.get_untracked(),
+                                                pacing: pacing.get_untracked(),
                                             })
                                         }
                                     >
@@ -369,6 +414,7 @@ pub fn LeekDailyCard(
     });
     let count = RwSignal::new(1u32);
     let policy = RwSignal::new(OpponentPolicy::default());
+    let pacing = RwSignal::new(Pacing::default());
     let opponents = RwSignal::new(None::<Result<Vec<Opponent>, ApiError>>);
     let target = FightTarget::Solo { leek };
     let opponents_account = account.clone();
@@ -431,6 +477,7 @@ pub fn LeekDailyCard(
             <div class="actions">
                 <CountInput count />
                 <PolicyPicker policy />
+                <PacingPicker pacing />
                 <button
                     class="primary"
                     on:click=move |_| {
@@ -439,6 +486,7 @@ pub fn LeekDailyCard(
                             target,
                             count: count.get_untracked(),
                             policy: policy.get_untracked(),
+                            pacing: pacing.get_untracked(),
                         })
                     }
                 >

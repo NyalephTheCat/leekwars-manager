@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::features::garden::{FightTarget, OpponentPolicy};
+use crate::features::garden::{FightTarget, OpponentPolicy, Pacing};
 use crate::features::share::FightSource;
 use crate::features::tournament::Entrant;
 use crate::scope::{Credential, Scope};
@@ -150,6 +150,25 @@ pub enum Request {
         /// How opponents are chosen.
         #[serde(default)]
         policy: OpponentPolicy,
+        /// Whether each fight is generated before the next starts.
+        #[serde(default)]
+        pacing: Pacing,
+    },
+    /// Buy the 50-fight pack with habs and turn it into garden fights.
+    #[serde(rename = "garden.buy_fights")]
+    GardenBuyFights {
+        /// Account.
+        account: String,
+    },
+    /// Spend a leek's unspent capital on one characteristic.
+    #[serde(rename = "leek.capital")]
+    LeekCapital {
+        /// Account.
+        account: String,
+        /// Leek id.
+        leek: u64,
+        /// Characteristic (`life`, `strength`, …).
+        stat: String,
     },
     /// Register leeks, the farmer or team compositions to the next tournaments.
     #[serde(rename = "tournament.register")]
@@ -199,6 +218,8 @@ impl Request {
             Request::GitCheckout { .. } => "git.checkout",
             Request::FightReproduce { .. } => "fight.reproduce",
             Request::GardenFight { .. } => "garden.fight",
+            Request::GardenBuyFights { .. } => "garden.buy_fights",
+            Request::LeekCapital { .. } => "leek.capital",
             Request::TournamentRegister { .. } => "tournament.register",
             Request::TournamentUnregister { .. } => "tournament.unregister",
             Request::BrRegister { .. } => "br.register",
@@ -219,6 +240,8 @@ impl Request {
             | Request::GitCheckout { account, .. }
             | Request::FightReproduce { account, .. }
             | Request::GardenFight { account, .. }
+            | Request::GardenBuyFights { account }
+            | Request::LeekCapital { account, .. }
             | Request::TournamentRegister { account, .. }
             | Request::TournamentUnregister { account, .. }
             | Request::BrRegister { account, .. }
@@ -231,7 +254,8 @@ impl Request {
         match self {
             Request::AiAssign { leek, .. }
             | Request::LoadoutApply { leek, .. }
-            | Request::Restat { leek, .. } => vec![*leek],
+            | Request::Restat { leek, .. }
+            | Request::LeekCapital { leek, .. } => vec![*leek],
             Request::GardenFight {
                 target: FightTarget::Solo { leek },
                 ..

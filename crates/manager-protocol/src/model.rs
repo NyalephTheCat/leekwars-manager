@@ -795,6 +795,25 @@ pub enum Request {
         /// How opponents are chosen.
         #[serde(default)]
         policy: crate::daily::OpponentPolicy,
+        /// Whether each fight is generated before the next starts.
+        #[serde(default)]
+        pacing: crate::daily::Pacing,
+    },
+    /// Buy the 50-fight pack with habs and turn it into garden fights.
+    #[serde(rename = "garden.buy_fights")]
+    GardenBuyFights {
+        /// Account.
+        account: String,
+    },
+    /// Spend a leek's unspent capital on one characteristic.
+    #[serde(rename = "leek.capital")]
+    LeekCapital {
+        /// Account.
+        account: String,
+        /// Leek id.
+        leek: u64,
+        /// Characteristic (`life`, `strength`, …).
+        stat: String,
     },
     /// Register to the next tournaments.
     #[serde(rename = "tournament.register")]
@@ -861,6 +880,8 @@ impl Request {
             Request::GitCheckout { .. } => "git.checkout",
             Request::FightReproduce { .. } => "fight.reproduce",
             Request::GardenFight { .. } => "garden.fight",
+            Request::GardenBuyFights { .. } => "garden.buy_fights",
+            Request::LeekCapital { .. } => "leek.capital",
             Request::TournamentRegister { .. } => "tournament.register",
             Request::TournamentUnregister { .. } => "tournament.unregister",
             Request::BrRegister { .. } => "br.register",

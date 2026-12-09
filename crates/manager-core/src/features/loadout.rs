@@ -5,6 +5,7 @@
 //! of its own.
 
 use leekwars_api::CachePolicy;
+use leekwars_data::Stat;
 use serde_json::json;
 
 use super::inventory::restat_potions;
@@ -74,6 +75,89 @@ pub(crate) async fn restat_draft(m: &Manager, account: &str, leek: u64) -> Resul
             potions: 1,
             ..Cost::default()
         },
+    })
+}
+
+/// Points of `stat` that `capital` buys on top of `bought` points already bought, and the
+/// capital it takes (the site's price tiers; what cannot buy a whole step stays unspent).
+pub(crate) fn capital_purchase(stat: Stat, bought: u32, capital: u32) -> (u32, u32) {
+    let tiers = leekwars_data::rules::tiers(stat);
+    let (mut points, mut spent) = (0u32, 0u32);
+    loop {
+        let at = bought + points;
+        let Some(t) = tiers.iter().rev().find(|t| t.from <= at).or(tiers.first()) else {
+            break;
+        };
+        if capital - spent < t.capital {
+            break;
+        }
+        points += t.points;
+        spent += t.capital;
+    }
+    (points, spent)
+}
+
+/// The plan spending a leek's unspent capital on one characteristic (`leek/spend-capital`,
+/// an `account` key); nothing to do when the capital buys nothing.
+pub(crate) async fn capital_draft(
+    m: &Manager,
+    account: &str,
+    leek: u64,
+    stat: &str,
+) -> Result<Draft> {
+    let stat: Stat = stat
+        .parse()
+        .map_err(|_| Error::Refused(format!("unknown characteristic `{stat}`")))?;
+    let client = m.reader(account).await?;
+    let pl = client.leek_private(leek, CachePolicy::Bypass).await?;
+    let base = leekwars_data::rules::base_stats(pl.level)
+        .map(|b| i64::from(b[stat]))
+        .unwrap_or(0);
+    let now = pl.stat(stat).unwrap_or(base);
+    let bought = u32::try_from(now - base).unwrap_or(0);
+    let (points, spent) = capital_purchase(stat, bought, pl.capital);
+    let inputs = json!({"leek": {"id": pl.id, "level": pl.level, "capital": pl.capital},
+                        "stat": stat.api_name(), "value": now});
+    if points == 0 {
+        return Ok(Draft {
+            inputs,
+            ..Draft::default()
+        });
+    }
+    let (via, scope) = m.credential(account, "leek/spend-capital").await?;
+    let characteristics = json!({ stat.api_name(): points }).to_string();
+    Ok(Draft {
+        inputs,
+        calls: vec![Call::new(
+            account,
+            via,
+            scope,
+            HttpMethod::Post,
+            "leek/spend-capital",
+            &[
+                ("leek_id", pl.id.to_string()),
+                ("characteristics", characteristics),
+            ],
+            format!(
+                "spend {spent} capital of leek {} on {points} {}",
+                pl.name,
+                stat.api_name()
+            ),
+        )],
+        changes: vec![
+            Change::new(
+                format!("leek {} · {}", pl.name, stat.api_name()),
+                now,
+                now + i64::from(points),
+            ),
+            Change::new(
+                format!("leek {} · unspent capital", pl.name),
+                pl.capital,
+                pl.capital - spent,
+            ),
+        ],
+        warnings: Vec::new(),
+        cost: Cost::default(),
     })
 }
 
@@ -406,5 +490,21 @@ mod with_lab {
         );
         draft.calls.push(apply);
         Ok(draft)
+    }
+}
+
+#[cfg(test)]
+mod capital_tests {
+    use super::*;
+
+    #[test]
+    fn capital_buys_from_the_current_tier() {
+        // Life: 4 per capital up to 1000 bought, then 3.
+        assert_eq!(capital_purchase(Stat::Life, 0, 5), (20, 5));
+        assert_eq!(capital_purchase(Stat::Life, 996, 3), (10, 3));
+        // Strength: 2 per capital up to 200, then 1; nothing left over.
+        assert_eq!(capital_purchase(Stat::Strength, 198, 3), (4, 3));
+        // TP: 30 capital a point at first; 29 buys nothing.
+        assert_eq!(capital_purchase(Stat::Tp, 0, 29), (0, 0));
     }
 }

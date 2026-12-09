@@ -6,7 +6,8 @@ design (D-017) in `manager-core`, so every front-end behaves the same.
 ## Plan
 
 A front-end turns an action into a `Request` (`ai.pull`, `ai.assign`, `loadout.apply`,
-`leek.restat`, `market.buy`, `forge.alter`, `git.clone`, `git.checkout`, `fight.reproduce`) and calls
+`leek.restat`, `market.buy`, `forge.alter`, `git.clone`, `git.checkout`, `fight.reproduce`, and the
+daily ones: `garden.fight`, `garden.buy_fights`, `leek.capital`, `tournament.*`, `br.*`) and calls
 `Manager::plan` (or `Manager::submit`). Planning **reads** the accounts and produces a `Plan`:
 
 - `calls`: the exact API calls, in order: account, credential (key or session), scope the
@@ -41,7 +42,10 @@ alteration that does not fit or whose break probability is above
 4. claims the plan atomically (`UPDATE … WHERE state = 'pending'`): two confirmations
    racing cannot both run it;
 5. sends the calls in order and stops at the first failure: the plan ends `executed` or
-   `failed` (never retried: plan again);
+   `failed` (never retried: plan again). In a plan of garden fights, a fight the site refuses
+   for its opponent (`target_not_in_garden`…, after choosing again a few times) or because it
+   is still generating the previous one is reported and the next fight still runs; any other
+   error (no fight left, a credential…) stops the rest;
 6. logs the outcome (answers with anything looking like a credential redacted).
 
 Everything is in the local log (`lw history`): planned, executed, failed, stale, expired,
