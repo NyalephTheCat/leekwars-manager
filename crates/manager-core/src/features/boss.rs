@@ -595,102 +595,6 @@ pub(crate) fn history_ids(farmer: &leekwars_api::Farmer) -> BTreeMap<u64, i32> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rec(fight: u64, boss: &str, levels: &[u16], won: bool) -> BossRecord {
-        BossRecord {
-            fight,
-            boss: boss.into(),
-            levels: levels.to_vec(),
-            won,
-        }
-    }
-
-    fn leek(id: u64, level: u16) -> BossLeek {
-        BossLeek {
-            id,
-            name: format!("L{id}"),
-            level,
-        }
-    }
-
-    #[test]
-    fn compares_sides_by_levels() {
-        assert!(weaker_or_equal(&[100], &[150, 20]));
-        assert!(weaker_or_equal(&[100, 90], &[90, 100]));
-        assert!(!weaker_or_equal(&[100, 90], &[200]));
-        assert!(!weaker_or_equal(&[201], &[200, 200]));
-    }
-
-    #[test]
-    fn estimates_from_dominated_fights() {
-        let none = dominance_estimate(&[], "nasu_samurai", &[300]);
-        assert!((none.probability - 0.5).abs() < 1e-9);
-        let records = [
-            rec(1, "nasu_samurai", &[250], true),
-            rec(2, "nasu_samurai", &[260, 100], true),
-            rec(3, "nasu_samurai", &[280], true),
-            // A stronger side won: says nothing about a weaker one.
-            rec(4, "nasu_samurai", &[301, 301], true),
-            // A weaker side lost: says nothing about a stronger one.
-            rec(5, "nasu_samurai", &[100], false),
-            rec(6, "fennel_king", &[301, 301, 301, 301], false),
-            rec(1, "nasu_samurai", &[250], true),
-        ];
-        let e = dominance_estimate(&records, "nasu_samurai", &[290, 120]);
-        assert!((e.probability - 0.8).abs() < 1e-9, "{e:?}");
-        assert!(e.evidence.starts_with("3 wins"));
-        let f = dominance_estimate(&records, "fennel_king", &[301, 301]);
-        assert!((f.probability - 1.0 / 3.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn chooses_the_best_set_per_boss() {
-        let bosses = [
-            Boss {
-                id: 1,
-                name: "nasu_samurai".into(),
-                level: 100,
-            },
-            Boss {
-                id: 2,
-                name: "fennel_king".into(),
-                level: 200,
-            },
-        ];
-        let records = [
-            rec(1, "nasu_samurai", &[200], true),
-            rec(2, "nasu_samurai", &[200], true),
-            rec(3, "nasu_samurai", &[200], true),
-            rec(4, "fennel_king", &[301, 301, 301], false),
-        ];
-        let leeks = [leek(1, 250), leek(2, 150)];
-        let choices = best_per_boss(&bosses, &leeks, |b, set| {
-            let levels: Vec<u16> = set.iter().map(|l| l.level).collect();
-            dominance_estimate(&records, &b.name, &levels)
-        });
-        assert_eq!(choices.len(), 2);
-        // Nasu: 0.8 with either set containing the level-250 leek; both leeks (more xp).
-        assert_eq!(choices[0].boss.id, 1);
-        assert_eq!(choices[0].participants.len(), 2);
-        assert!((choices[0].estimate.probability - 0.8).abs() < 1e-9);
-        // Fennel: one loss by a stronger side, 1/3.
-        assert!((choices[1].estimate.probability - 1.0 / 3.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn reads_records() {
-        let v = json!({"id": 9, "type": 4, "winner": 1, "status": 2, "boss_name": "nasu_samurai",
-            "farmers1": {"77": {}}, "leeks1": [{"level": 120}, {"level": 99}]});
-        let r = record_of(&v, 77).unwrap();
-        assert_eq!((r.fight, r.won, r.levels.clone()), (9, true, vec![120, 99]));
-        assert!(record_of(&v, 78).is_none());
-        assert!(record_of(&json!({"type": 1}), 77).is_none());
-    }
-}
-
 /// A [`BossPredictor`] backed by simulation: the participants' builds against the boss's mobs
 /// (`leekwars-boss`'s arenas and mob AIs, rebuilt from real records), one AI driving every
 /// leek, over a fixed set of seeds; results are cached by boss and participants.
@@ -784,5 +688,101 @@ impl BossPredictor for SimBossPredictor {
         let p = score.rate();
         self.cache.lock().ok()?.insert(key, p);
         Some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(fight: u64, boss: &str, levels: &[u16], won: bool) -> BossRecord {
+        BossRecord {
+            fight,
+            boss: boss.into(),
+            levels: levels.to_vec(),
+            won,
+        }
+    }
+
+    fn leek(id: u64, level: u16) -> BossLeek {
+        BossLeek {
+            id,
+            name: format!("L{id}"),
+            level,
+        }
+    }
+
+    #[test]
+    fn compares_sides_by_levels() {
+        assert!(weaker_or_equal(&[100], &[150, 20]));
+        assert!(weaker_or_equal(&[100, 90], &[90, 100]));
+        assert!(!weaker_or_equal(&[100, 90], &[200]));
+        assert!(!weaker_or_equal(&[201], &[200, 200]));
+    }
+
+    #[test]
+    fn estimates_from_dominated_fights() {
+        let none = dominance_estimate(&[], "nasu_samurai", &[300]);
+        assert!((none.probability - 0.5).abs() < 1e-9);
+        let records = [
+            rec(1, "nasu_samurai", &[250], true),
+            rec(2, "nasu_samurai", &[260, 100], true),
+            rec(3, "nasu_samurai", &[280], true),
+            // A stronger side won: says nothing about a weaker one.
+            rec(4, "nasu_samurai", &[301, 301], true),
+            // A weaker side lost: says nothing about a stronger one.
+            rec(5, "nasu_samurai", &[100], false),
+            rec(6, "fennel_king", &[301, 301, 301, 301], false),
+            rec(1, "nasu_samurai", &[250], true),
+        ];
+        let e = dominance_estimate(&records, "nasu_samurai", &[290, 120]);
+        assert!((e.probability - 0.8).abs() < 1e-9, "{e:?}");
+        assert!(e.evidence.starts_with("3 wins"));
+        let f = dominance_estimate(&records, "fennel_king", &[301, 301]);
+        assert!((f.probability - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn chooses_the_best_set_per_boss() {
+        let bosses = [
+            Boss {
+                id: 1,
+                name: "nasu_samurai".into(),
+                level: 100,
+            },
+            Boss {
+                id: 2,
+                name: "fennel_king".into(),
+                level: 200,
+            },
+        ];
+        let records = [
+            rec(1, "nasu_samurai", &[200], true),
+            rec(2, "nasu_samurai", &[200], true),
+            rec(3, "nasu_samurai", &[200], true),
+            rec(4, "fennel_king", &[301, 301, 301], false),
+        ];
+        let leeks = [leek(1, 250), leek(2, 150)];
+        let choices = best_per_boss(&bosses, &leeks, |b, set| {
+            let levels: Vec<u16> = set.iter().map(|l| l.level).collect();
+            dominance_estimate(&records, &b.name, &levels)
+        });
+        assert_eq!(choices.len(), 2);
+        // Nasu: 0.8 with either set containing the level-250 leek; both leeks (more xp).
+        assert_eq!(choices[0].boss.id, 1);
+        assert_eq!(choices[0].participants.len(), 2);
+        assert!((choices[0].estimate.probability - 0.8).abs() < 1e-9);
+        // Fennel: one loss by a stronger side, 1/3.
+        assert!((choices[1].estimate.probability - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_records() {
+        let v = json!({"id": 9, "type": 4, "winner": 1, "status": 2, "boss_name": "nasu_samurai",
+            "farmers1": {"77": {}}, "leeks1": [{"level": 120}, {"level": 99}]});
+        let r = record_of(&v, 77).unwrap();
+        assert_eq!((r.fight, r.won, r.levels.clone()), (9, true, vec![120, 99]));
+        assert!(record_of(&v, 78).is_none());
+        assert!(record_of(&json!({"type": 1}), 77).is_none());
     }
 }
