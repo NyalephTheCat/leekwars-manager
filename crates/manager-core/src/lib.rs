@@ -49,6 +49,8 @@ pub mod secrets;
 pub use accounts::AccountInfo;
 pub use error::{Error, Result};
 pub use features::ai::{AiHealth, AiStatus, LeekAi};
+#[cfg(feature = "lab")]
+pub use features::boss::SimBossPredictor;
 pub use features::boss::{
     Boss, BossChoice, BossEstimate, BossLeek, BossOptions, BossPredictor, BossRecord,
 };

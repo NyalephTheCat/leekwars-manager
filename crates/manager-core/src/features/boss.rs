@@ -18,9 +18,10 @@
 //!   published: the drops seen are resources of the boss's theme (Nasu: flower, wrench,
 //!   eggplant flesh, topaz, habs boxes…; Fennel: sliced fennel; Pumpkin: seeds, lantern).
 //!
-//! The mobs' AIs and items are the server's: a fight against a boss cannot be simulated
-//! exactly (our engine replays recorded boss fights, but cannot play new ones). The odds come
-//! from a [`BossPredictor`] when one is installed (e.g. a lab simulation); otherwise from the
+//! The mobs' AIs and items are the server's and unpublished: a boss fight cannot be simulated
+//! exactly. `leekwars-boss` (generator) plays new ones with mob AIs rebuilt from real records
+//! (boss mechanics as recorded, fighters approximated): [`SimBossPredictor`] (feature `lab`)
+//! gives odds from those simulations. Without a [`BossPredictor`] the odds come from the
 //! built-in [`dominance_estimate`] over the account's own recorded boss fights.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -687,5 +688,101 @@ mod tests {
         assert_eq!((r.fight, r.won, r.levels.clone()), (9, true, vec![120, 99]));
         assert!(record_of(&v, 78).is_none());
         assert!(record_of(&json!({"type": 1}), 77).is_none());
+    }
+}
+
+/// A [`BossPredictor`] backed by simulation: the participants' builds against the boss's mobs
+/// (`leekwars-boss`'s arenas and mob AIs, rebuilt from real records), one AI driving every
+/// leek, over a fixed set of seeds; results are cached by boss and participants.
+///
+/// The mob AIs are a model (their turn-by-turn agreement with real mobs is measured by the
+/// generator's `boss-check`), so the probability is an estimate, not a replay.
+#[cfg(feature = "lab")]
+pub struct SimBossPredictor {
+    data: lab_arena::GameData,
+    ai: lab_arena::LoadedAi,
+    builds: BTreeMap<u64, lab_arena::suite::Build>,
+    fights: usize,
+    threads: usize,
+    cache: std::sync::Mutex<BTreeMap<(String, Vec<u64>), f64>>,
+}
+
+#[cfg(feature = "lab")]
+impl fmt::Debug for SimBossPredictor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimBossPredictor")
+            .field("ai", &self.ai.label())
+            .field("leeks", &self.builds.len())
+            .field("fights", &self.fights)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "lab")]
+impl SimBossPredictor {
+    /// A predictor playing `fights` fights per query (on `threads` workers, 0: all CPUs) with
+    /// `ai`, the leeks' builds given by leek id.
+    pub fn new(
+        data: lab_arena::GameData,
+        ai: lab_arena::LoadedAi,
+        builds: BTreeMap<u64, lab_arena::suite::Build>,
+        fights: usize,
+        threads: usize,
+    ) -> Self {
+        SimBossPredictor {
+            data,
+            ai,
+            builds,
+            fights: fights.max(1),
+            threads,
+            cache: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[cfg(feature = "lab")]
+impl BossPredictor for SimBossPredictor {
+    fn name(&self) -> &str {
+        "simulation"
+    }
+
+    fn win_probability(
+        &self,
+        _account: &str,
+        boss: &Boss,
+        participants: &[BossLeek],
+    ) -> Option<f64> {
+        if participants.is_empty() || participants.len() > MAX_PARTICIPANTS {
+            return None;
+        }
+        let key = (
+            boss.name.clone(),
+            participants.iter().map(|l| l.id).collect::<Vec<_>>(),
+        );
+        if let Some(&p) = self.cache.lock().ok()?.get(&key) {
+            return Some(p);
+        }
+        let party: Vec<lab_arena::suite::Build> = participants
+            .iter()
+            .map(|l| {
+                self.builds.get(&l.id).map(|b| lab_arena::suite::Build {
+                    name: l.name.clone(),
+                    ..b.clone()
+                })
+            })
+            .collect::<Option<_>>()?;
+        let mut eval = lab_loadout::boss::BossEval::new(
+            &self.data.catalog,
+            self.ai.clone(),
+            &lab_arena::Mode::Interpreter,
+            self.threads,
+            leekwars_batch::Cancel::new(),
+        )
+        .ok()?;
+        let seeds = lab_loadout::boss::seeds(1, 0, self.fights);
+        let score = eval.score(&boss.name, &party, &seeds).ok()??;
+        let p = score.rate();
+        self.cache.lock().ok()?.insert(key, p);
+        Some(p)
     }
 }
