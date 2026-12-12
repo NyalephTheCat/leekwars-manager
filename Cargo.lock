@@ -2009,6 +2009,7 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 [[package]]
 name = "lab-arena"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.0#86c76b998fd99e69f1b9835c944a260546106ac7"
 dependencies = [
  "lab-ledger",
  "lab-search",
@@ -2028,6 +2029,7 @@ dependencies = [
 [[package]]
 name = "lab-ledger"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.0#86c76b998fd99e69f1b9835c944a260546106ac7"
 dependencies = [
  "postgres",
  "serde",
@@ -2040,6 +2042,7 @@ dependencies = [
 [[package]]
 name = "lab-loadout"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.0#86c76b998fd99e69f1b9835c944a260546106ac7"
 dependencies = [
  "lab-arena",
  "lab-ledger",
@@ -2059,6 +2062,7 @@ dependencies = [
 [[package]]
 name = "lab-search"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.0#86c76b998fd99e69f1b9835c944a260546106ac7"
 dependencies = [
  "leekwars-controller",
  "leekwars-data",
@@ -2077,6 +2081,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "leekscript-analysis"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 dependencies = [
  "leekscript-host",
  "leekscript-runtime",
@@ -2086,6 +2091,7 @@ dependencies = [
 [[package]]
 name = "leekscript-aot"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 dependencies = [
  "leekscript-host",
  "leekscript-jit",
@@ -2101,6 +2107,7 @@ dependencies = [
 [[package]]
 name = "leekscript-host"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 dependencies = [
  "serde",
 ]
@@ -2108,6 +2115,7 @@ dependencies = [
 [[package]]
 name = "leekscript-jit"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -2124,6 +2132,7 @@ dependencies = [
 [[package]]
 name = "leekscript-runtime"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 dependencies = [
  "indexmap",
  "libm",
@@ -2135,10 +2144,12 @@ dependencies = [
 [[package]]
 name = "leekscript-syntax"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 
 [[package]]
 name = "leekscript-vm"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekscript-rs?tag=v0.24.0#6cf6837e6b54ad415ead614c498f0e6d8b4ffab2"
 dependencies = [
  "leekscript-analysis",
  "leekscript-host",
@@ -2152,6 +2163,7 @@ dependencies = [
 [[package]]
 name = "leekwars-api"
 version = "0.1.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-core?tag=v0.1.2#5b02f6f3c2f9d1bd1fc674d2ff16ea51cfcf8931"
 dependencies = [
  "leekwars-data",
  "leekwars-fightlog",
@@ -2166,8 +2178,11 @@ dependencies = [
 [[package]]
 name = "leekwars-batch"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
+ "leekwars-data",
  "leekwars-engine",
+ "leekwars-fightlog",
  "leekwars-ls",
  "leekwars-scenario",
  "rayon",
@@ -2176,6 +2191,7 @@ dependencies = [
 [[package]]
 name = "leekwars-boss"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
  "leekwars-controller",
  "leekwars-data",
@@ -2191,6 +2207,7 @@ dependencies = [
 [[package]]
 name = "leekwars-controller"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
  "leekscript-host",
  "leekwars-data",
@@ -2202,6 +2219,7 @@ dependencies = [
 [[package]]
 name = "leekwars-data"
 version = "0.1.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-core?tag=v0.1.2#5b02f6f3c2f9d1bd1fc674d2ff16ea51cfcf8931"
 dependencies = [
  "bitflags 2.13.2",
  "jiff",
@@ -2217,6 +2235,7 @@ dependencies = [
 [[package]]
 name = "leekwars-engine"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
  "leekwars-data",
  "leekwars-fightlog",
@@ -2227,6 +2246,7 @@ dependencies = [
 [[package]]
 name = "leekwars-fightlog"
 version = "0.1.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-core?tag=v0.1.2#5b02f6f3c2f9d1bd1fc674d2ff16ea51cfcf8931"
 dependencies = [
  "jiff",
  "leekwars-data",
@@ -2240,6 +2260,7 @@ dependencies = [
 [[package]]
 name = "leekwars-ls"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
  "leekscript-aot",
  "leekscript-host",
@@ -2257,6 +2278,7 @@ dependencies = [
 [[package]]
 name = "leekwars-replay"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
  "leekwars-data",
  "leekwars-engine",
@@ -2268,6 +2290,7 @@ dependencies = [
 [[package]]
 name = "leekwars-scenario"
 version = "0.1.0"
+source = "git+https://github.com/NyalephTheCat/leekwars-generator?tag=v0.2.8#42827a0f8c7e7084871c2ded589c37b2a30d7ae4"
 dependencies = [
  "leekwars-boss",
  "leekwars-controller",
@@ -5230,83 +5253,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "lab-jobs"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "lab-tune"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-capi"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-cli"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-fmt"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-json"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-ls"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-wasm"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekwars-capi"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekwars-wasm"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "lab-jobs"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "lab-tune"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-capi"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-cli"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-fmt"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-json"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-ls"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekscript-wasm"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekwars-capi"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "leekwars-wasm"
-version = "0.1.0"

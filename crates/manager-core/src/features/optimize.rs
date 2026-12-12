@@ -291,6 +291,7 @@ fn verdict(v: Verdict) -> String {
         Verdict::AStronger => "stronger".into(),
         Verdict::BStronger => "weaker".into(),
         Verdict::NoDifference => "no difference".into(),
+        Verdict::Identical => "identical".into(),
     }
 }
 
