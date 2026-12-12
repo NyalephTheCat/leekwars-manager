@@ -49,11 +49,12 @@ web:
         echo "need wasm-bindgen CLI $want (found: ${have:-none}): cargo install wasm-bindgen-cli --version $want" >&2
         exit 1
     fi
+    t=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)   # shared in the umbrella
     cargo build -p manager-web --target wasm32-unknown-unknown --profile wasm-release
     mkdir -p crates/manager-web/dist
     find crates/manager-web/dist -mindepth 1 -delete
     wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir crates/manager-web/dist --out-name manager_web \
-        target/wasm32-unknown-unknown/wasm-release/manager_web.wasm
+        "$t/wasm32-unknown-unknown/wasm-release/manager_web.wasm"
     cp crates/manager-web/static/* crates/manager-web/dist/
     ls -l crates/manager-web/dist
 
@@ -70,9 +71,10 @@ demo: web
 web-smoke: web
     #!/usr/bin/env bash
     set -euo pipefail
+    t=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)   # shared in the umbrella
     cargo build -p manager-server --features lab --example demo
     work=$(mktemp -d)
-    DEMO_PORT=${DEMO_PORT:-7499} target/debug/examples/demo > "$work/demo.log" 2>&1 &
+    DEMO_PORT=${DEMO_PORT:-7499} "$t/debug/examples/demo" > "$work/demo.log" 2>&1 &
     demo=$!
     trap 'kill $demo 2>/dev/null || true; rm -f "$work/demo.log"; rmdir "$work"' EXIT
     for _ in $(seq 1 100); do grep -q 'launch link' "$work/demo.log" && break; sleep 0.2; done
