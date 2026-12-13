@@ -2008,8 +2008,8 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
 name = "lab-arena"
-version = "0.3.1"
-source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.1#69b46abee7ddf60da2fb4e7858022fe2f1a12848"
+version = "0.3.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.2#50ae09299cb606d4b62fc8927e9ce2c8bb020956"
 dependencies = [
  "lab-ledger",
  "lab-search",
@@ -2028,8 +2028,8 @@ dependencies = [
 
 [[package]]
 name = "lab-ledger"
-version = "0.3.1"
-source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.1#69b46abee7ddf60da2fb4e7858022fe2f1a12848"
+version = "0.3.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.2#50ae09299cb606d4b62fc8927e9ce2c8bb020956"
 dependencies = [
  "postgres",
  "serde",
@@ -2041,8 +2041,8 @@ dependencies = [
 
 [[package]]
 name = "lab-loadout"
-version = "0.3.1"
-source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.1#69b46abee7ddf60da2fb4e7858022fe2f1a12848"
+version = "0.3.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.2#50ae09299cb606d4b62fc8927e9ce2c8bb020956"
 dependencies = [
  "lab-arena",
  "lab-ledger",
@@ -2061,8 +2061,8 @@ dependencies = [
 
 [[package]]
 name = "lab-search"
-version = "0.3.1"
-source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.1#69b46abee7ddf60da2fb4e7858022fe2f1a12848"
+version = "0.3.2"
+source = "git+https://github.com/NyalephTheCat/leekwars-lab?tag=v0.3.2#50ae09299cb606d4b62fc8927e9ce2c8bb020956"
 dependencies = [
  "leekwars-controller",
  "leekwars-data",
