@@ -417,14 +417,14 @@ mod with_lab {
             warnings,
             ..Draft::default()
         };
-        if current.with_items_of(&target) == target && current.capital == target.capital {
+        changes(&pl.name, &current, &target, &items, &mut draft.changes);
+        if draft.changes.is_empty() {
             draft.warnings.push(format!(
                 "leek {} already wears this build: nothing to do",
                 pl.name
             ));
             return Ok(draft);
         }
-        changes(&pl.name, &current, &target, &items, &mut draft.changes);
         if restat {
             let admin_left: u32 = admin.iter().filter_map(|t| potions.get(t)).sum();
             let normal_left: u32 = normal.iter().filter_map(|t| potions.get(t)).sum();

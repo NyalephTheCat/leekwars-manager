@@ -613,6 +613,7 @@ async fn harvest_adds_missing_fights_to_the_corpus() {
 #[cfg(feature = "lab")]
 mod loadouts {
     use super::*;
+    use serde_json::Value;
 
     const BUILD: &str = r#"
         name = "starter"
@@ -667,6 +668,47 @@ mod loadouts {
                 "set_id=77&leek_id=11&use_restat=false".into()
             )
         );
+    }
+
+    /// The leek already has the build's capital (strength 20 = 40 points): only the items
+    /// differ, which must still be applied (the check once compared the capital alone).
+    async fn mount_leek(e: &Env, weapons: Value, chips: Value) {
+        Mock::given(path(format!("/api/leek/get-private/{LEEK}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(leek_json(
+                &[(Stat::Strength, 40)],
+                weapons,
+                chips,
+                json!([]),
+            )))
+            .with_priority(1)
+            .mount(&e.server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn apply_an_items_only_change() {
+        let e = env("").await;
+        mount_leek(&e, json!([]), json!([])).await;
+        mount_create(&e).await;
+        let plan = run(&e, apply(BUILD)).await;
+        assert_eq!(plan.calls.len(), 2, "{:?}", plan.warnings);
+        assert_eq!(plan.cost.potions, 0);
+        assert!(plan.changes.iter().any(|c| c.subject.ends_with("weapon")));
+        assert!(!plan.changes.iter().any(|c| c.subject.contains("capital")));
+    }
+
+    #[tokio::test]
+    async fn nothing_to_do_when_the_build_is_worn() {
+        let e = env("").await;
+        mount_leek(
+            &e,
+            json!([{"id": 500, "template": 37}]),
+            json!([{"id": 501, "template": 1}]),
+        )
+        .await;
+        let plan = e.manager.plan(apply(BUILD)).await.unwrap();
+        assert!(plan.calls.is_empty(), "{:?}", plan.changes);
+        assert!(plan.warnings.iter().any(|w| w.contains("nothing to do")));
     }
 
     #[tokio::test]
